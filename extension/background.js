@@ -3,6 +3,7 @@
 
 import {
 	buildDomReadExpression,
+	buildFrameGuardExpression,
 	buildNativeClickResolveExpression,
 	buildNativeFillResolveExpression,
 	buildNativeSelectExpression,
@@ -45,6 +46,8 @@ import {
 
 import { createRecordingController, recordingCapabilities } from "./recording.mjs";
 import { createRecordingGuard } from "./recording-guard.mjs";
+import { runUpload } from "./upload.mjs";
+import { runDrag } from "./drag.mjs";
 
 // Every extension CDP path (including ordinary raw commands) crosses this guard.
 // Save the actual Chrome method before installing target-specific ownership checks.
@@ -1783,6 +1786,72 @@ async function dispatchUnfiltered(method, params, operatedTab) {
 			};
 		}
 
+		case "upload": {
+			const tab = await resolveTab(params);
+			await ensureDebugger(tab.id);
+			const policies = await activeFilterPolicies("upload", params, tab);
+			const denyRules = interactionDenyRules(policies);
+			const targets = [{ selector: params.selector, frame_selector: params.frame_selector }];
+			if (params.trigger_selector) {
+				targets.push({
+					selector: params.trigger_selector,
+					frame_selector: params.frame_selector,
+				});
+			}
+			const guardMeta = await evaluateInteractionGuards(tab, targets, denyRules);
+			const data = await runUpload(tab, params, {
+				sendCommand: (...args) => chrome.debugger.sendCommand(...args),
+				addEventListener: (fn) => chrome.debugger.onEvent.addListener(fn),
+				removeEventListener: (fn) => chrome.debugger.onEvent.removeListener(fn),
+				withFocusEmulation,
+			});
+			return attachFilterMetadata(
+				{
+					ok: true,
+					data,
+					meta: await buildMeta({ window_id: tab.windowId, tab_id: tab.id }),
+				},
+				guardMeta,
+			);
+		}
+
+		case "drag": {
+			const tab = await resolveTab(params);
+			await ensureDebugger(tab.id);
+			const policies = await activeFilterPolicies("drag", params, tab);
+			const denyRules = interactionDenyRules(policies);
+			const targets = [];
+			for (const endpoint of [params.from, params.to]) {
+				if (typeof endpoint === "string" && endpoint.trim()) {
+					targets.push({ selector: endpoint.trim(), frame_selector: params.frame_selector });
+				} else if (
+					endpoint &&
+					typeof endpoint === "object" &&
+					typeof endpoint.selector === "string" &&
+					endpoint.selector.trim()
+				) {
+					targets.push({
+						selector: endpoint.selector.trim(),
+						frame_selector: params.frame_selector,
+					});
+				}
+			}
+			const guardMeta = await evaluateInteractionGuards(tab, targets, denyRules);
+			const data = await runDrag(tab, params, {
+				sendCommand: (...args) => chrome.debugger.sendCommand(...args),
+				withFocusEmulation,
+				sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+			});
+			return attachFilterMetadata(
+				{
+					ok: true,
+					data,
+					meta: await buildMeta({ window_id: tab.windowId, tab_id: tab.id }),
+				},
+				guardMeta,
+			);
+		}
+
 		case "cdp": {
 			const tab = await resolveTab(params);
 			await ensureDebugger(tab.id);
@@ -2389,6 +2458,33 @@ function filterDeniedError(metadata) {
 		code: "FILTER_DENIED",
 		filterMeta: metadata,
 	});
+}
+
+// Run interaction deny-rule guards for upload/drag targets (same-origin
+// iframes included). Returns merged filter metadata, or throws FILTER_DENIED.
+async function evaluateInteractionGuards(tab, targets, denyRules) {
+	if (!denyRules || denyRules.length === 0) return null;
+	let metadata = null;
+	for (const target of targets) {
+		if (!target || !target.selector) continue;
+		const evaluated = await chrome.debugger.sendCommand(
+			{ tabId: tab.id },
+			"Runtime.evaluate",
+			{
+				expression: buildFrameGuardExpression(
+					target.selector,
+					target.frame_selector || "",
+					denyRules,
+				),
+				returnByValue: true,
+			},
+		);
+		const result = runtimeEvaluateValue(evaluated);
+		if (result?.metadata) metadata = mergeFilterMetadata(metadata, result.metadata);
+		if (result?.status === "denied") throw filterDeniedError(result.metadata);
+		if (result?.status === "error") checkInteractionError(result);
+	}
+	return metadata;
 }
 
 // ─── user annotations (annotation mode) ───────────────────────────────────

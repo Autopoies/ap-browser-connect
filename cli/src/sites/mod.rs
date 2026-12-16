@@ -723,11 +723,11 @@ fn expand_steps(
             .next()
             .ok_or_else(|| anyhow!("step has no method"))?;
         if ![
-            "goto", "wait", "eval", "text", "click", "fill", "press", "scroll",
+            "goto", "wait", "eval", "text", "click", "fill", "press", "scroll", "upload", "drag",
         ]
         .contains(&method.as_str())
         {
-            bail!("unknown step method '{}'; allowed: goto, wait, eval, text, click, fill, press, scroll", method);
+            bail!("unknown step method '{}'; allowed: goto, wait, eval, text, click, fill, press, scroll, upload, drag", method);
         }
         let expanded = expand_value(value, method, args)?;
         let step_obj = build_step_obj(method, &expanded)?;
@@ -746,6 +746,9 @@ fn expand_value(value: &Value, method: &str, args: &HashMap<String, Value>) -> R
             Ok(Value::String(expanded))
         }
         Value::Object(map) => {
+            if method == "upload" || method == "drag" {
+                return expand_nested_value(value, args);
+            }
             let mut out = serde_json::Map::new();
             for (k, v) in map {
                 let js_ctx =
@@ -757,6 +760,28 @@ fn expand_value(value: &Value, method: &str, args: &HashMap<String, Value>) -> R
                     other => other.clone(),
                 };
                 out.insert(k.clone(), ev);
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+// Recursive template expansion for upload/drag step objects and arrays (e.g.
+// `files: ["{{args.file}}"]`, `to: {x: "{{args.x}}", y: 10}`).
+fn expand_nested_value(value: &Value, args: &HashMap<String, Value>) -> Result<Value> {
+    match value {
+        Value::String(s) => Ok(Value::String(expand_template(s, args, false, false)?)),
+        Value::Array(items) => Ok(Value::Array(
+            items
+                .iter()
+                .map(|item| expand_nested_value(item, args))
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), expand_nested_value(v, args)?);
             }
             Ok(Value::Object(out))
         }
@@ -986,6 +1011,113 @@ fn build_step_obj(method: &str, expanded: &Value) -> Result<Value> {
                 params["selector"] = json!(s);
             }
             Ok(json!({"method": "scroll", "params": params}))
+        }
+        "upload" => {
+            let obj = expanded.as_object().ok_or_else(|| {
+                anyhow!("upload step needs an object: {{selector, files, frame_selector?, trigger_selector?, timeout_ms?}}")
+            })?;
+            let selector = obj
+                .get("selector")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("upload step needs a non-empty selector"))?;
+            let raw_files: Vec<&str> = match obj.get("files") {
+                Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim()],
+                Some(Value::Array(items)) if !items.is_empty() => items
+                    .iter()
+                    .map(|v| v.as_str().map(str::trim))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| anyhow!("upload step files must be path strings"))?,
+                _ => bail!("upload step needs files (a path string or an array of paths)"),
+            };
+            let mut files = Vec::with_capacity(raw_files.len());
+            for raw in raw_files {
+                if raw.is_empty() {
+                    bail!("upload step contains an empty file path");
+                }
+                let canonical = std::fs::canonicalize(raw)
+                    .with_context(|| format!("upload step: file not found: {raw}"))?;
+                files.push(canonical.to_string_lossy().into_owned());
+            }
+            let mut params = serde_json::Map::new();
+            params.insert("selector".into(), json!(selector));
+            params.insert("files".into(), json!(files));
+            for key in ["frame_selector", "trigger_selector"] {
+                if let Some(s) = obj
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.insert(key.into(), json!(s));
+                }
+            }
+            if let Some(ms) = obj.get("timeout_ms").and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            }) {
+                params.insert("timeout_ms".into(), json!(ms));
+            }
+            Ok(json!({"method": "upload", "params": Value::Object(params)}))
+        }
+        "drag" => {
+            let obj = expanded.as_object().ok_or_else(|| {
+                anyhow!("drag step needs an object: {{from, to, frame_selector?, steps?, duration_ms?, hold_ms?}}")
+            })?;
+            let coerce_number = |v: &Value| -> Option<f64> {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+            };
+            let normalize_endpoint = |key: &str| -> Result<Value> {
+                let raw = obj
+                    .get(key)
+                    .ok_or_else(|| anyhow!("drag step needs {key}"))?;
+                match raw {
+                    Value::String(s) if !s.trim().is_empty() => Ok(json!(s.trim())),
+                    Value::Object(m) => {
+                        if let (Some(x), Some(y)) = (m.get("x"), m.get("y")) {
+                            let (Some(x), Some(y)) = (coerce_number(x), coerce_number(y)) else {
+                                bail!("drag {key} x/y must be numbers");
+                            };
+                            Ok(json!({"x": x, "y": y}))
+                        } else if let Some(s) = m
+                            .get("selector")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Ok(json!(s))
+                        } else {
+                            bail!("drag {key} object must be {{x, y}} or {{selector}}")
+                        }
+                    }
+                    _ => bail!("drag {key} must be a CSS selector string or {{x, y}} object"),
+                }
+            };
+            let mut params = serde_json::Map::new();
+            params.insert("from".into(), normalize_endpoint("from")?);
+            params.insert("to".into(), normalize_endpoint("to")?);
+            if let Some(s) = obj
+                .get("frame_selector")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                params.insert("frame_selector".into(), json!(s));
+            }
+            let coerce_int = |key: &str| -> Option<i64> {
+                obj.get(key).and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
+            };
+            for key in ["steps", "duration_ms", "hold_ms"] {
+                if let Some(v) = coerce_int(key) {
+                    params.insert(key.into(), json!(v));
+                }
+            }
+            Ok(json!({"method": "drag", "params": Value::Object(params)}))
         }
         _ => bail!("unknown method"),
     }
@@ -1535,6 +1667,101 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn upload_step_expands_files_and_canonicalizes_paths() {
+        let path =
+            std::env::temp_dir().join(format!("apb-upload-test-{}.pptx", std::process::id()));
+        std::fs::write(&path, b"fake-pptx").unwrap();
+        let canonical = std::fs::canonicalize(&path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let args = HashMap::from([(
+            "file".to_string(),
+            json!(path.to_string_lossy().into_owned()),
+        )]);
+
+        let step = HashMap::from([(
+            "upload".to_string(),
+            json!({
+                "selector": "input[type=file]",
+                "frame_selector": "iframe[src*='/picker/']",
+                "trigger_selector": "#uploadButtonId",
+                "files": ["{{args.file}}"],
+                "timeout_ms": 4000
+            }),
+        )]);
+        let expanded = expand_steps(&[step], &args).unwrap();
+        assert_eq!(
+            expanded[0],
+            json!({
+                "method": "upload",
+                "params": {
+                    "selector": "input[type=file]",
+                    "files": [canonical],
+                    "frame_selector": "iframe[src*='/picker/']",
+                    "trigger_selector": "#uploadButtonId",
+                    "timeout_ms": 4000
+                }
+            })
+        );
+
+        // Single string file form expands and normalizes identically.
+        let single = HashMap::from([(
+            "upload".to_string(),
+            json!({"selector": "input", "files": "{{args.file}}"}),
+        )]);
+        let expanded = expand_steps(&[single], &args).unwrap();
+        assert_eq!(expanded[0]["params"]["files"], json!([canonical]));
+
+        let missing = HashMap::from([(
+            "upload".to_string(),
+            json!({"selector": "input", "files": "/definitely/missing/file.pptx"}),
+        )]);
+        let err = expand_steps(&[missing], &HashMap::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("upload step: file not found"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn drag_step_normalizes_endpoints_and_numeric_params() {
+        let step = HashMap::from([(
+            "drag".to_string(),
+            json!({
+                "from": "#from-node",
+                "to": {"x": "{{args.x}}", "y": 220},
+                "frame_selector": "iframe#canvas",
+                "steps": 8,
+                "duration_ms": "{{args.duration}}",
+                "hold_ms": 40
+            }),
+        )]);
+        let args = HashMap::from([
+            ("x".to_string(), json!("120.5")),
+            ("duration".to_string(), json!(450)),
+        ]);
+        let expanded = expand_steps(&[step], &args).unwrap();
+        assert_eq!(
+            expanded[0],
+            json!({
+                "method": "drag",
+                "params": {
+                    "from": "#from-node",
+                    "to": {"x": 120.5, "y": 220.0},
+                    "frame_selector": "iframe#canvas",
+                    "steps": 8,
+                    "duration_ms": 450,
+                    "hold_ms": 40
+                }
+            })
+        );
+        let bad = HashMap::from([("drag".to_string(), json!({"from": "", "to": "#b"}))]);
+        assert!(expand_steps(&[bad], &HashMap::new()).is_err());
     }
 
     fn test_adapter() -> Adapter {

@@ -201,7 +201,10 @@ steps:
 
 ### Available step methods
 
-`goto`, `wait`, `eval`, `text`, `click`, `fill`, `press`, `scroll` — each maps to the corresponding ap-browser primitive.
+`goto`, `wait`, `eval`, `text`, `click`, `fill`, `press`, `scroll`, `upload`, `drag` — each maps to the corresponding ap-browser primitive.
+
+- `upload`: `{selector, files, frame_selector?, trigger_selector?, timeout_ms?}` — set local path(s) on `<input type=file>` via the extension's `DOM.setFileInputFiles`. `frame_selector` resolves the input inside a same-origin iframe; `trigger_selector` switches to intercepted file-chooser mode (native click opens the chooser; the extension sets files on the opened input). Requires CLI+extension 0.3.0.
+- `drag`: `{from, to, frame_selector?, steps?, duration_ms?, hold_ms?}` — native mouse drag between CSS selectors (optionally inside a same-origin iframe) or `{x, y}` viewport coordinates. Requires CLI+extension 0.3.0.
 
 ### Pagination: two patterns
 

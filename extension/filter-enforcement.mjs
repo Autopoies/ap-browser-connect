@@ -424,6 +424,28 @@ function interactionPrelude() {
     const guardInteractionTarget = ${guardInteractionTarget.toString()};`;
 }
 
+// Resolve + filter guard for interaction targets that may live inside a
+// same-origin iframe (upload / drag selectors). Returns {status, metadata}
+// by value; callers resolve the actual node/point in a second step.
+export function buildFrameGuardExpression(targetSelector, frameSelector, rules) {
+	return `(() => {
+    ${interactionPrelude()}
+    const frameSel = ${JSON.stringify(frameSelector || "")};
+    let doc = document;
+    if (frameSel) {
+      const frame = document.querySelector(frameSel);
+      if (!frame) return { status: "frame_not_found", metadata: emptyFilterMetadata() };
+      try { doc = frame.contentDocument; } catch (_) { doc = null; }
+      if (!doc) return { status: "frame_inaccessible", metadata: emptyFilterMetadata() };
+    }
+    const guard = guardInteractionTarget(doc, ${JSON.stringify(targetSelector)}, ${JSON.stringify(rules)}, {});
+    if (guard.error) return { status: "error", error: guard.error, metadata: guard.metadata };
+    if (guard.denied) return { status: "denied", metadata: guard.metadata };
+    if (!guard.target) return { status: "not_found", metadata: guard.metadata };
+    return { status: "ok", metadata: guard.metadata };
+  })()`;
+}
+
 export function buildNativeClickResolveExpression(targetSelector, rules, options = {}) {
 	return `(() => {
     ${interactionPrelude()}
