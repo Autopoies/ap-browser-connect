@@ -8,7 +8,6 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 // ── Reserved names that can never be site folders ─────────────────────────
@@ -24,6 +23,7 @@ pub const RESERVED_ARG_NAMES: &[&str] = &[
     "wait",
     "wait-online",
     "raw",
+    "json",
     "human",
     "read-stdin",
     "keep-tab",
@@ -296,19 +296,7 @@ fn load_site_dir(dir: &Path, site_name: &str) -> (Option<SiteMeta>, HashMap<Stri
 
 fn resolve_js_refs(adapter: &mut Adapter, site_dir: &Path) -> Result<()> {
     for step in &mut adapter.steps {
-        if let Some(val) = step.get_mut("eval") {
-            resolve_one_js_val(val, site_dir)?;
-        }
-        if let Some(wait_val) = step.get_mut("wait") {
-            if let Some(obj) = wait_val.as_object_mut() {
-                if let Some(val) = obj.get_mut("eval") {
-                    resolve_one_js_val(val, site_dir)?;
-                }
-                if let Some(val) = obj.get_mut("until_eval") {
-                    resolve_one_js_val(val, site_dir)?;
-                }
-            }
-        }
+        resolve_js_refs_in_step(step, site_dir)?;
     }
     if let Some(ref mut ws) = adapter.wait_strategy {
         if let Some(val) = ws.get_mut("eval") {
@@ -316,6 +304,82 @@ fn resolve_js_refs(adapter: &mut Adapter, site_dir: &Path) -> Result<()> {
         }
         if let Some(val) = ws.get_mut("until_eval") {
             resolve_one_js_val(val, site_dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_js_refs_in_step(step: &mut HashMap<String, Value>, site_dir: &Path) -> Result<()> {
+    if let Some(val) = step.get_mut("eval") {
+        resolve_one_js_val(val, site_dir)?;
+    }
+    if let Some(wait_val) = step.get_mut("wait") {
+        if let Some(obj) = wait_val.as_object_mut() {
+            if let Some(val) = obj.get_mut("eval") {
+                resolve_one_js_val(val, site_dir)?;
+            }
+            if let Some(val) = obj.get_mut("until_eval") {
+                resolve_one_js_val(val, site_dir)?;
+            }
+        }
+    }
+    if let Some(foreach_val) = step.get_mut("foreach") {
+        if let Some(obj) = foreach_val.as_object_mut() {
+            if let Some(Value::Array(items)) = obj.get_mut("steps") {
+                for item in items {
+                    if let Some(map) = item.as_object_mut() {
+                        // Nested foreach steps use serde_json maps; mirror the
+                        // same resolution rules as top-level adapter steps.
+                        for (method, val) in map.iter_mut() {
+                            match method.as_str() {
+                                "eval" => resolve_one_js_val(val, site_dir)?,
+                                "wait" => {
+                                    if let Some(wait_obj) = val.as_object_mut() {
+                                        for key in ["eval", "until_eval"] {
+                                            if let Some(v) = wait_obj.get_mut(key) {
+                                                resolve_one_js_val(v, site_dir)?;
+                                            }
+                                        }
+                                    }
+                                }
+                                "foreach" => resolve_js_refs_in_foreach_value(val, site_dir)?,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_js_refs_in_foreach_value(val: &mut Value, site_dir: &Path) -> Result<()> {
+    let Some(obj) = val.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(Value::Array(items)) = obj.get_mut("steps") else {
+        return Ok(());
+    };
+    for item in items {
+        let Some(map) = item.as_object_mut() else {
+            continue;
+        };
+        for (method, step_val) in map.iter_mut() {
+            match method.as_str() {
+                "eval" => resolve_one_js_val(step_val, site_dir)?,
+                "wait" => {
+                    if let Some(wait_obj) = step_val.as_object_mut() {
+                        for key in ["eval", "until_eval"] {
+                            if let Some(v) = wait_obj.get_mut(key) {
+                                resolve_one_js_val(v, site_dir)?;
+                            }
+                        }
+                    }
+                }
+                "foreach" => resolve_js_refs_in_foreach_value(step_val, site_dir)?,
+                _ => {}
+            }
         }
     }
     Ok(())
@@ -390,13 +454,14 @@ pub fn dispatch_site(
 
     // Parse CLI args
     let parsed = parse_args(adapter, raw_args)?;
-    let human = raw_args.iter().any(|a| a == "--human");
-    let format_ndjson = raw_args.iter().any(|a| a == "--format")
-        && raw_args
-            .windows(2)
-            .any(|w| w[0] == "--format" && w[1] == "ndjson");
-    let pipe_detected = !atty_is_tty();
-    let want_ndjson = format_ndjson || (pipe_detected && !raw_args.iter().any(|a| a == "--format"));
+    let json_mode = crate::output::json_requested() || raw_args.iter().any(|a| a == "--json");
+    let human = !json_mode && raw_args.iter().any(|a| a == "--human");
+    let format_ndjson = raw_args
+        .windows(2)
+        .any(|w| w[0] == "--format" && w[1] == "ndjson");
+    // Canonical envelope is the machine default; NDJSON streaming is explicit
+    // (`--format ndjson`) and never auto-enabled just because stdout is piped.
+    let want_ndjson = format_ndjson && !json_mode;
     let read_stdin = raw_args.iter().any(|a| a == "--read-stdin");
     let tab_override = extract_flag(raw_args, "--tab").and_then(|s| s.parse::<i64>().ok());
     let profile_override =
@@ -715,6 +780,18 @@ fn expand_steps(
     steps: &[HashMap<String, Value>],
     args: &HashMap<String, Value>,
 ) -> Result<Vec<Value>> {
+    expand_steps_scoped(steps, args, &HashMap::new())
+}
+
+const EXPANDABLE_METHODS: &[&str] = &[
+    "goto", "wait", "eval", "text", "click", "fill", "press", "scroll", "upload", "drag",
+];
+
+fn expand_steps_scoped(
+    steps: &[HashMap<String, Value>],
+    args: &HashMap<String, Value>,
+    locals: &HashMap<String, Value>,
+) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(steps.len());
     for step in steps {
         // Each step is {method: value} — exactly one key
@@ -722,32 +799,152 @@ fn expand_steps(
             .iter()
             .next()
             .ok_or_else(|| anyhow!("step has no method"))?;
-        if ![
-            "goto", "wait", "eval", "text", "click", "fill", "press", "scroll", "upload", "drag",
-        ]
-        .contains(&method.as_str())
-        {
-            bail!("unknown step method '{}'; allowed: goto, wait, eval, text, click, fill, press, scroll, upload, drag", method);
+        if method == "foreach" {
+            out.push(expand_foreach_step(value, args, locals)?);
+            continue;
         }
-        let expanded = expand_value(value, method, args)?;
+        if !EXPANDABLE_METHODS.contains(&method.as_str()) {
+            bail!(
+                "unknown step method '{}'; allowed: {}, foreach",
+                method,
+                EXPANDABLE_METHODS.join(", ")
+            );
+        }
+        let expanded = expand_value(value, method, args, locals)?;
         let step_obj = build_step_obj(method, &expanded)?;
         out.push(step_obj);
     }
     Ok(out)
 }
 
-fn expand_value(value: &Value, method: &str, args: &HashMap<String, Value>) -> Result<Value> {
+/// Expand a control-flow `foreach` step into one extension-side step whose
+/// items each carry their fully expanded sub-step list. Template scoping is
+/// kept inside this module so adapters never know the runtime protocol.
+fn expand_foreach_step(
+    value: &Value,
+    args: &HashMap<String, Value>,
+    locals: &HashMap<String, Value>,
+) -> Result<Value> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow!("foreach step needs an object: {{items, as?, when?, item_when?, stop_on_error?, steps}}"))?;
+    let items = resolve_foreach_items(
+        obj.get("items")
+            .ok_or_else(|| anyhow!("foreach step needs items"))?,
+        args,
+        locals,
+    )?;
+    let var = match obj.get("as") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(_) => bail!("foreach.as must be a non-empty string"),
+        None => "item".to_string(),
+    };
+    if var.contains('.')
+        || var
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+    {
+        bail!("foreach.as must be a simple identifier");
+    }
+    let nested = obj
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("foreach.steps must be a non-empty array"))?;
+    if nested.is_empty() {
+        bail!("foreach.steps must be a non-empty array");
+    }
+    let nested_steps: Vec<HashMap<String, Value>> = nested
+        .iter()
+        .map(|v| {
+            serde_json::from_value::<HashMap<String, Value>>(v.clone())
+                .map_err(|e| anyhow!("foreach.steps entries must be step objects: {e}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let stop_on_error = obj
+        .get("stop_on_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let item_when = obj.get("item_when").and_then(Value::as_str);
+    let mut expanded_items = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let mut item_val = item.clone();
+        if let Value::Object(map) = &mut item_val {
+            map.insert("_index".into(), json!(idx));
+        }
+        let mut scope = locals.clone();
+        scope.insert(var.clone(), item_val);
+        let sub_steps = expand_steps_scoped(&nested_steps, args, &scope)?;
+        let mut entry = serde_json::Map::new();
+        if let Some(when) = item_when {
+            entry.insert(
+                "when".into(),
+                Value::String(expand_template(when, args, &scope, false, true)?),
+            );
+        }
+        entry.insert("steps".into(), Value::Array(sub_steps));
+        expanded_items.push(Value::Object(entry));
+    }
+    let mut params = serde_json::Map::new();
+    params.insert("items".into(), Value::Array(expanded_items));
+    params.insert("stop_on_error".into(), json!(stop_on_error));
+    if let Some(when) = obj.get("when").and_then(Value::as_str) {
+        params.insert(
+            "when".into(),
+            Value::String(expand_template(when, args, locals, false, true)?),
+        );
+    }
+    Ok(json!({"method": "foreach", "params": Value::Object(params)}))
+}
+
+fn resolve_foreach_items(
+    value: &Value,
+    args: &HashMap<String, Value>,
+    locals: &HashMap<String, Value>,
+) -> Result<Vec<Value>> {
+    if let Value::Array(items) = value {
+        return Ok(items.clone());
+    }
+    let Value::String(s) = value else {
+        bail!("foreach.items must be a JSON array or a template resolving to one");
+    };
+    let trimmed = s.trim();
+    let resolved = if trimmed.starts_with("{{")
+        && trimmed.ends_with("}}")
+        && !trimmed[2..trimmed.len() - 2].contains("{{")
+    {
+        resolve_template_expr(&trimmed[2..trimmed.len() - 2], args, locals)?
+    } else {
+        Value::String(expand_template(s, args, locals, false, false)?)
+    };
+    let parsed = match resolved {
+        Value::Array(items) => return Ok(items),
+        Value::String(text) => serde_json::from_str::<Value>(text.trim())
+            .with_context(|| "foreach.items must resolve to a JSON array")?,
+        other => other,
+    };
+    match parsed {
+        Value::Array(items) => Ok(items),
+        _ => bail!("foreach.items must resolve to a JSON array"),
+    }
+}
+
+fn expand_value(
+    value: &Value,
+    method: &str,
+    args: &HashMap<String, Value>,
+    locals: &HashMap<String, Value>,
+) -> Result<Value> {
     // URL templates encode values; eval templates escape JavaScript string fragments.
     let is_url_context = method == "goto";
     let is_js_context = method == "eval";
     match value {
         Value::String(s) => {
-            let expanded = expand_template(s, args, is_url_context, is_js_context)?;
+            let expanded = expand_template(s, args, locals, is_url_context, is_js_context)?;
             Ok(Value::String(expanded))
         }
         Value::Object(map) => {
             if method == "upload" || method == "drag" {
-                return expand_nested_value(value, args);
+                return expand_nested_value(value, args, locals);
             }
             let mut out = serde_json::Map::new();
             for (k, v) in map {
@@ -755,7 +952,7 @@ fn expand_value(value: &Value, method: &str, args: &HashMap<String, Value>) -> R
                     is_js_context || (method == "wait" && (k == "eval" || k == "until_eval"));
                 let ev = match v {
                     Value::String(s) => {
-                        Value::String(expand_template(s, args, is_url_context, js_ctx)?)
+                        Value::String(expand_template(s, args, locals, is_url_context, js_ctx)?)
                     }
                     other => other.clone(),
                 };
@@ -769,19 +966,25 @@ fn expand_value(value: &Value, method: &str, args: &HashMap<String, Value>) -> R
 
 // Recursive template expansion for upload/drag step objects and arrays (e.g.
 // `files: ["{{args.file}}"]`, `to: {x: "{{args.x}}", y: 10}`).
-fn expand_nested_value(value: &Value, args: &HashMap<String, Value>) -> Result<Value> {
+fn expand_nested_value(
+    value: &Value,
+    args: &HashMap<String, Value>,
+    locals: &HashMap<String, Value>,
+) -> Result<Value> {
     match value {
-        Value::String(s) => Ok(Value::String(expand_template(s, args, false, false)?)),
+        Value::String(s) => Ok(Value::String(expand_template(
+            s, args, locals, false, false,
+        )?)),
         Value::Array(items) => Ok(Value::Array(
             items
                 .iter()
-                .map(|item| expand_nested_value(item, args))
+                .map(|item| expand_nested_value(item, args, locals))
                 .collect::<Result<Vec<_>>>()?,
         )),
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                out.insert(k.clone(), expand_nested_value(v, args)?);
+                out.insert(k.clone(), expand_nested_value(v, args, locals)?);
             }
             Ok(Value::Object(out))
         }
@@ -792,6 +995,7 @@ fn expand_nested_value(value: &Value, args: &HashMap<String, Value>) -> Result<V
 fn expand_template(
     s: &str,
     args: &HashMap<String, Value>,
+    locals: &HashMap<String, Value>,
     url_context: bool,
     js_context: bool,
 ) -> Result<String> {
@@ -803,7 +1007,7 @@ fn expand_template(
             // Find closing }}
             if let Some(end) = s[i + 2..].find("}}") {
                 let expr = &s[i + 2..i + 2 + end];
-                let val = resolve_template_expr(expr, args)?;
+                let val = resolve_template_expr(expr, args, locals)?;
                 let replaced = if url_context {
                     match &val {
                         Value::String(s) => percent_encode(s),
@@ -855,16 +1059,45 @@ fn escape_js_string_fragment(value: &str) -> String {
     out
 }
 
-fn resolve_template_expr(expr: &str, args: &HashMap<String, Value>) -> Result<Value> {
+fn resolve_template_expr(
+    expr: &str,
+    args: &HashMap<String, Value>,
+    locals: &HashMap<String, Value>,
+) -> Result<Value> {
     let trimmed = expr.trim();
     if let Some(arith) = trimmed.strip_prefix("eval ") {
         return Ok(Value::String(eval_arith(arith, args)?.to_string()));
     }
-    let key = trimmed.strip_prefix("args.").unwrap_or(trimmed);
-    Ok(args
-        .get(key)
-        .cloned()
-        .unwrap_or(Value::String(String::new())))
+    let parts: Vec<&str> = trimmed.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Ok(Value::String(String::new()));
+    }
+    let (mut cur, mut idx) = if parts[0] == "args" {
+        let Some(key) = parts.get(1) else {
+            return Ok(Value::String(String::new()));
+        };
+        match args.get(*key) {
+            Some(v) => (v.clone(), 2),
+            None => return Ok(Value::String(String::new())),
+        }
+    } else if let Some(v) = locals.get(parts[0]) {
+        (v.clone(), 1)
+    } else if let Some(v) = args.get(parts[0]) {
+        (v.clone(), 1)
+    } else {
+        return Ok(Value::String(String::new()));
+    };
+    while idx < parts.len() {
+        let Value::Object(map) = cur else {
+            return Ok(Value::String(String::new()));
+        };
+        match map.get(parts[idx]) {
+            Some(next) => cur = next.clone(),
+            None => return Ok(Value::String(String::new())),
+        }
+        idx += 1;
+    }
+    Ok(cur)
 }
 
 fn eval_arith(expr: &str, args: &HashMap<String, Value>) -> Result<i64> {
@@ -1205,6 +1438,7 @@ fn parse_args(adapter: &Adapter, raw: &[String]) -> Result<HashMap<String, Value
             || arg == "--read-stdin"
             || arg == "--human"
             || arg == "--raw"
+            || arg == "--json"
             || arg == "--tab"
             || arg == "--profile"
             || arg == "--map"
@@ -1274,6 +1508,15 @@ fn coerce_value(ty: &str, s: &str) -> Result<Value> {
             s.to_lowercase().as_str(),
             "true" | "1" | "yes"
         ))),
+        "json" => {
+            let raw = if let Some(path) = s.strip_prefix('@') {
+                std::fs::read_to_string(path)
+                    .with_context(|| format!("could not read JSON arg file '{path}'"))?
+            } else {
+                s.to_string()
+            };
+            serde_json::from_str(&raw).with_context(|| format!("expected JSON value, got '{}'", s))
+        }
         other => bail!("unknown arg type '{}'", other),
     }
 }
@@ -1338,20 +1581,8 @@ fn print_response(mut resp: Value, ndjson: bool, human: bool) {
         // Security diagnostics use stderr so adapter business records on stdout
         // keep the exact declared NDJSON shape.
         emit_security_metadata(&resp);
-        if let Some(data) = resp.get("data") {
-            if let Some(arr) = data.as_array() {
-                for item in arr {
-                    println!("{}", serde_json::to_string(item).unwrap_or_default());
-                }
-            } else {
-                println!("{}", serde_json::to_string(data).unwrap_or_default());
-            }
-        } else {
-            println!("{}", serde_json::to_string(&resp).unwrap_or_default());
-        }
-    } else {
-        println!("{}", serde_json::to_string(&resp).unwrap_or_default());
     }
+    super::output::emit_machine(&resp, ndjson);
 }
 
 fn emit_security_metadata(resp: &Value) {
@@ -1427,10 +1658,6 @@ fn extract_flag(args: &[String], flag: &str) -> Option<String> {
         .find(|w| w[0] == flag_with)
         .and_then(|w| w.get(1))
         .cloned()
-}
-
-fn atty_is_tty() -> bool {
-    std::io::stdout().is_terminal()
 }
 
 // ── Helpers for live verify (used by lint module) ──────────────────────────
@@ -1596,7 +1823,14 @@ mod tests {
         )]);
 
         assert_eq!(
-            expand_template("前缀 '{{args.value}}' 后缀", &args, false, true).unwrap(),
+            expand_template(
+                "前缀 '{{args.value}}' 后缀",
+                &args,
+                &HashMap::new(),
+                false,
+                true
+            )
+            .unwrap(),
             "前缀 '\\'\\\"\\\\\\n\\` \\${x}\\u2028\\u2029中文' 后缀"
         );
     }
@@ -1605,7 +1839,7 @@ mod tests {
     fn non_eval_template_keeps_plain_values() {
         let args = HashMap::from([("selector".to_string(), json!(r#"[title="中文"]"#))]);
         assert_eq!(
-            expand_template("{{args.selector}}", &args, false, false).unwrap(),
+            expand_template("{{args.selector}}", &args, &HashMap::new(), false, false).unwrap(),
             r#"[title="中文"]"#
         );
     }
@@ -1614,7 +1848,14 @@ mod tests {
     fn numeric_template_substitution_keeps_javascript_expression_shape() {
         let args = HashMap::from([("limit".to_string(), json!(25))]);
         assert_eq!(
-            expand_template("items.slice(0, {{args.limit}})", &args, false, true).unwrap(),
+            expand_template(
+                "items.slice(0, {{args.limit}})",
+                &args,
+                &HashMap::new(),
+                false,
+                true
+            )
+            .unwrap(),
             "items.slice(0, 25)"
         );
     }
@@ -1887,5 +2128,60 @@ args:
         assert_eq!(parse(&["needle"])["all"], json!(false));
         // A positional after a bare flag stays positional.
         assert_eq!(parse(&["--all", "needle"])["find"], json!("needle"));
+    }
+
+    #[test]
+    fn foreach_expands_scoped_item_templates_and_index() {
+        let steps: Vec<HashMap<String, Value>> = serde_yaml::from_str(
+            r#"
+- foreach:
+    items: "{{args.edits}}"
+    as: edit
+    item_when: "window.many.items[{{edit._index}}].apply === true"
+    steps:
+      - eval: "doThing('{{edit.find}}')"
+      - fill:
+          selector: '#f'
+          value: '{{edit.with}}'
+"#,
+        )
+        .unwrap();
+        let args = HashMap::from([(
+            "edits".to_string(),
+            json!([{"find": "a", "with": "b"}, {"find": "c", "with": "d"}]),
+        )]);
+        let expanded = expand_steps(&steps, &args).unwrap();
+        assert_eq!(expanded.len(), 1);
+        assert_eq!(expanded[0]["method"], json!("foreach"));
+        let items = expanded[0]["params"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0]["when"],
+            json!("window.many.items[0].apply === true")
+        );
+        assert_eq!(
+            items[0]["steps"][0]["params"]["expression"],
+            json!("doThing('a')")
+        );
+        assert_eq!(items[0]["steps"][1]["params"]["value"], json!("b"));
+        assert_eq!(items[1]["steps"][1]["params"]["value"], json!("d"));
+        assert!(items[0]["steps"][0]["params"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains("doThing('a')"));
+    }
+
+    #[test]
+    fn json_args_parse_inline_and_at_file() {
+        let tmp = std::env::temp_dir().join(format!("apb_json_arg_{}.json", std::process::id()));
+        std::fs::write(&tmp, r#"[{"find":"a","with":"b"}]"#).unwrap();
+        let file_arg = format!("@{}", tmp.display());
+        assert_eq!(
+            coerce_value("json", &file_arg).unwrap(),
+            json!([{"find": "a", "with": "b"}])
+        );
+        assert_eq!(coerce_value("json", r#"{"x":1}"#).unwrap(), json!({"x": 1}));
+        assert!(coerce_value("json", "not-json").is_err());
+        let _ = std::fs::remove_file(tmp);
     }
 }

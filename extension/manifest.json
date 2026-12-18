@@ -1,7 +1,7 @@
 {
 	"manifest_version": 3,
 	"name": "AP Browser Connect",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"description": "Open agent-driven Chrome control. Any agent + Rust CLI drives your already-logged-in browser.",
 	"action": {
 		"default_popup": "popup.html",

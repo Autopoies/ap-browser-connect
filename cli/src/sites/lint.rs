@@ -53,9 +53,9 @@ pub fn lint_adapter(a: &Adapter, site_folder: &str, _meta: Option<&SiteMeta>) ->
     // name field would match filename — but we don't have filename here. Skip (checked at load).
     // args types valid & global CLI flag collision check
     for (name, def) in &a.args {
-        if !["string", "int", "bool"].contains(&def.arg_type.as_str()) {
+        if !["string", "int", "bool", "json"].contains(&def.arg_type.as_str()) {
             errors.push(format!(
-                "arg '{}' has invalid type '{}'; allowed: string, int, bool",
+                "arg '{}' has invalid type '{}'; allowed: string, int, bool, json",
                 name, def.arg_type
             ));
         }
@@ -80,43 +80,16 @@ pub fn lint_adapter(a: &Adapter, site_folder: &str, _meta: Option<&SiteMeta>) ->
             ));
         }
     }
-    // step methods allowed
-    let allowed = [
-        "goto", "wait", "eval", "text", "click", "fill", "press", "scroll", "select", "upload",
-        "drag",
-    ];
+    // step methods allowed (recursive through foreach control steps)
     let mut eval_count = 0;
-    for (i, step) in a.steps.iter().enumerate() {
-        if step.len() != 1 {
-            errors.push(format!("step {} must have exactly one method key", i + 1));
-            continue;
-        }
-        let method = step.keys().next().unwrap();
-        if !allowed.contains(&method.as_str()) {
-            errors.push(format!(
-                "step {} unknown method '{}'; allowed: {}",
-                i + 1,
-                method,
-                allowed.join(", ")
-            ));
-        }
-        if method == "eval" {
-            eval_count += 1;
-        }
-        if let Some(val) = step.values().next() {
-            let template_errs = check_templates(val, &a.args);
-            for e in template_errs {
-                errors.push(format!("step {}: {}", i + 1, e));
-            }
-            if method == "eval" {
-                if let Some(s) = val.as_str() {
-                    if s.ends_with(".js") && !s.contains('\n') && s.len() < 200 {
-                        errors.push(format!("step {}: eval references '{}' but file was not loaded (site dir missing the .js file)", i + 1, s));
-                    }
-                }
-            }
-        }
-    }
+    lint_steps(
+        &a.steps,
+        &a.args,
+        &std::collections::HashSet::new(),
+        &mut errors,
+        &mut eval_count,
+        "",
+    );
     // input.field references declared arg
     if let Some(input) = &a.input {
         if let Some(field) = &input.field {
@@ -139,9 +112,133 @@ pub fn lint_adapter(a: &Adapter, site_folder: &str, _meta: Option<&SiteMeta>) ->
     LintResult { errors, warnings }
 }
 
-fn check_templates(
+fn lint_steps(
+    steps: &[HashMap<String, Value>],
+    args: &indexmap::IndexMap<String, crate::sites::ArgDef>,
+    scoped: &std::collections::HashSet<String>,
+    errors: &mut Vec<String>,
+    eval_count: &mut usize,
+    prefix: &str,
+) {
+    let allowed = [
+        "goto", "wait", "eval", "text", "click", "fill", "press", "scroll", "select", "upload",
+        "drag", "foreach",
+    ];
+    for (i, step) in steps.iter().enumerate() {
+        let label = if prefix.is_empty() {
+            format!("step {}", i + 1)
+        } else {
+            format!("{prefix} {}", i + 1)
+        };
+        if step.len() != 1 {
+            errors.push(format!("{label} must have exactly one method key"));
+            continue;
+        }
+        let method = step.keys().next().unwrap();
+        if !allowed.contains(&method.as_str()) {
+            errors.push(format!(
+                "{label} unknown method '{}'; allowed: {}",
+                method,
+                allowed.join(", ")
+            ));
+            continue;
+        }
+        let Some(val) = step.values().next() else {
+            continue;
+        };
+        if method == "foreach" {
+            lint_foreach(val, args, scoped, errors, eval_count, &label);
+            continue;
+        }
+        if method == "eval" {
+            *eval_count += 1;
+        }
+        for e in check_templates_scoped(val, args, scoped) {
+            errors.push(format!("{label}: {e}"));
+        }
+        if method == "eval" {
+            if let Some(s) = val.as_str() {
+                if s.ends_with(".js") && !s.contains('\n') && s.len() < 200 {
+                    errors.push(format!(
+                        "{label}: eval references '{}' but file was not loaded (site dir missing the .js file)",
+                        s
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn lint_foreach(
     val: &Value,
     args: &indexmap::IndexMap<String, crate::sites::ArgDef>,
+    scoped: &std::collections::HashSet<String>,
+    errors: &mut Vec<String>,
+    eval_count: &mut usize,
+    label: &str,
+) {
+    let Some(obj) = val.as_object() else {
+        errors.push(format!("{label}: foreach needs an object with items/steps"));
+        return;
+    };
+    match obj.get("items") {
+        Some(items) => {
+            for e in check_templates_scoped(items, args, scoped) {
+                errors.push(format!("{label} foreach items: {e}"));
+            }
+        }
+        None => errors.push(format!("{label}: foreach needs items")),
+    }
+    let as_name = obj.get("as").and_then(Value::as_str).unwrap_or("item");
+    if as_name.trim().is_empty()
+        || !as_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        errors.push(format!("{label}: foreach.as must be a simple identifier"));
+    }
+    if let Some(Value::String(w)) = obj.get("when") {
+        for e in check_templates_scoped(&Value::String(w.clone()), args, scoped) {
+            errors.push(format!("{label} foreach when: {e}"));
+        }
+    }
+    let Some(nested) = obj.get("steps").and_then(Value::as_array) else {
+        errors.push(format!("{label}: foreach needs a non-empty steps array"));
+        return;
+    };
+    if nested.is_empty() {
+        errors.push(format!("{label}: foreach steps must not be empty"));
+    }
+    let mut inner_scoped = scoped.clone();
+    inner_scoped.insert(as_name.to_string());
+    if let Some(Value::String(w)) = obj.get("item_when") {
+        for e in check_templates_scoped(&Value::String(w.clone()), args, &inner_scoped) {
+            errors.push(format!("{label} foreach item_when: {e}"));
+        }
+    }
+    let mut nested_steps = Vec::with_capacity(nested.len());
+    for entry in nested {
+        match serde_json::from_value::<HashMap<String, Value>>(entry.clone()) {
+            Ok(step) => nested_steps.push(step),
+            Err(_) => errors.push(format!(
+                "{label}: foreach steps entries must be step objects"
+            )),
+        }
+    }
+    lint_steps(
+        &nested_steps,
+        args,
+        &inner_scoped,
+        errors,
+        eval_count,
+        &format!("{label} foreach"),
+    );
+}
+
+fn check_templates_scoped(
+    val: &Value,
+    args: &indexmap::IndexMap<String, crate::sites::ArgDef>,
+    scoped: &std::collections::HashSet<String>,
 ) -> Vec<String> {
     let mut errs = Vec::new();
     let s = match val {
@@ -149,7 +246,7 @@ fn check_templates(
         Value::Object(m) => serde_json::to_string(&Value::Object(m.clone())).unwrap_or_default(),
         _ => return errs,
     };
-    // Find all {{args.X}} references
+    // Find all {{...}} references (same scan as the runtime expander)
     let mut i = 0;
     while i < s.len() {
         if let Some(start) = s[i..].find("{{") {
@@ -167,11 +264,11 @@ fn check_templates(
                                 "template eval references undeclared arg '{}'",
                                 tokens[0]
                             ));
-                        } else if !args
+                        } else if args
                             .get(lhs)
                             .map(|d| d.arg_type.as_str())
-                            .map(|t| t == "int")
-                            .unwrap_or(false)
+                            .map(|t| t != "int")
+                            .unwrap_or(true)
                         {
                             errs.push(format!(
                                 "template eval arg '{}' must be type int",
@@ -180,11 +277,22 @@ fn check_templates(
                         }
                     }
                 } else {
-                    let key = expr.strip_prefix("args.").unwrap_or(expr);
-                    if !args.contains_key(key) && key != "_input" {
+                    let parts: Vec<&str> = expr.split('.').filter(|p| !p.is_empty()).collect();
+                    if parts.is_empty() {
+                        errs.push("template expression is empty".to_string());
+                    } else if parts[0] == "args" {
+                        if parts.len() < 2 {
+                            errs.push("template expression 'args' needs a field".to_string());
+                        } else if !args.contains_key(parts[1]) && parts[1] != "_input" {
+                            errs.push(format!(
+                                "template variable 'args.{}' is not declared in 'args'",
+                                parts[1]
+                            ));
+                        }
+                    } else if !scoped.contains(parts[0]) {
                         errs.push(format!(
-                            "template variable 'args.{}' is not declared in 'args'",
-                            key
+                            "template variable '{}' is not declared in 'args' or a foreach item scope",
+                            expr
                         ));
                     }
                 }
@@ -246,7 +354,7 @@ pub fn verify_adapter(registry: &Registry, site: &str, cmd: &str, test_args: &Va
             let data_preview = resp
                 .get("data")
                 .and_then(|d| serde_json::to_string(d).ok())
-                .map(|s| s.chars().take(60).collect::<String>())
+                .map(|s| s.chars().take(240).collect::<String>())
                 .unwrap_or_default();
             println!("PASS ({})", data_preview);
         } else {

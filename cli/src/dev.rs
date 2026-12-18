@@ -210,7 +210,7 @@ fn print_or_emit(resp: Value, args: &[String]) {
     let want_ndjson = args
         .windows(2)
         .any(|w| w[0] == "--format" && w[1] == "ndjson");
-    let human = args.iter().any(|a| a == "--human");
+    let human = !crate::output::json_requested() && args.iter().any(|a| a == "--human");
     if human {
         crate::print_human(&resp);
         return;
@@ -1010,9 +1010,36 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(|s: &str| s)
 }
 
+fn positional_args(args: &[String]) -> Vec<&String> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--tab",
+        "--profile",
+        "--timeout",
+        "--window",
+        "--format",
+        "--wait-online",
+        "--map",
+    ];
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg.starts_with("--") {
+            if VALUE_FLAGS.contains(&arg.as_str()) && i + 1 < args.len() {
+                i += 1;
+            }
+        } else {
+            out.push(arg);
+        }
+        i += 1;
+    }
+    out
+}
+
 fn extension_cmd(args: &[String]) -> Result<()> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     let rest = args.get(1..).unwrap_or(&[]);
+    let positionals = positional_args(rest);
     match sub {
         "list" => {
             let r = rpc("dev.extension.list", json!({}), rest)?;
@@ -1020,16 +1047,15 @@ fn extension_cmd(args: &[String]) -> Result<()> {
             Ok(())
         }
         "get" => {
-            let id = rest
-                .iter()
-                .find(|a| !a.starts_with("--"))
+            let id = positionals
+                .first()
                 .ok_or_else(|| anyhow!("usage: dev extension get <id>"))?;
             let r = rpc("dev.extension.get", json!({"id": id}), rest)?;
             print_or_emit(r, args);
             Ok(())
         }
         "reload" => {
-            let id = rest.iter().find(|a| !a.starts_with("--"));
+            let id = positionals.first();
             let params = match id {
                 Some(i) => json!({"id": i}),
                 None => json!({}),
@@ -1039,27 +1065,24 @@ fn extension_cmd(args: &[String]) -> Result<()> {
             Ok(())
         }
         "enable" => {
-            let id = rest
-                .iter()
-                .find(|a| !a.starts_with("--"))
+            let id = positionals
+                .first()
                 .ok_or_else(|| anyhow!("usage: dev extension enable <id>"))?;
             let r = rpc("dev.extension.enable", json!({"id": id}), rest)?;
             print_or_emit(r, args);
             Ok(())
         }
         "disable" => {
-            let id = rest
-                .iter()
-                .find(|a| !a.starts_with("--"))
+            let id = positionals
+                .first()
                 .ok_or_else(|| anyhow!("usage: dev extension disable <id>"))?;
             let r = rpc("dev.extension.disable", json!({"id": id}), rest)?;
             print_or_emit(r, args);
             Ok(())
         }
         "uninstall" => {
-            let id = rest
-                .iter()
-                .find(|a| !a.starts_with("--"))
+            let id = positionals
+                .first()
                 .ok_or_else(|| anyhow!("usage: dev extension uninstall <id>"))?;
             let r = rpc("dev.extension.uninstall", json!({"id": id}), rest)?;
             print_or_emit(r, args);

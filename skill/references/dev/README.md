@@ -66,7 +66,8 @@ Structured debugging commands wrapping Chrome DevTools Protocol (CDP). Use these
 
 - `--tab <ID>` — target tab (default: active tab of focused window)
 - `--profile <ID>` — target profile
-- `--format json|ndjson` — output format (default: json; auto-switches to ndjson when piped)
+- `--format json|ndjson` — output format (default: canonical JSON envelope; NDJSON only when explicitly requested)
+- `--json` — force the canonical envelope on a TTY
 - `--human` — human-readable output
 
 ## When to use which

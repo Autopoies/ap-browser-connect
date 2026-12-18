@@ -71,7 +71,7 @@ test("--timeout bounds a silent host even when it ignores the timeout hint", asy
 test("doctor does not mistake a connectable socket for a responsive extension", { skip: process.platform === "win32" }, async t => {
 	const h = await harness(t, () => ({ error: { code: "TIMEOUT", message: "service worker unresponsive" } }), true);
 	const result = await h.run(["doctor", "--json"]);
-	const check = JSON.parse(result.stdout).checks.find(c => c.name === "extension online");
+	const check = JSON.parse(result.stdout).data.checks.find(c => c.name === "extension online");
 	assert.equal(check.status, "fail");
 	assert.match(check.message, /unresponsive|respond|TIMEOUT/i);
 });

@@ -1148,12 +1148,15 @@ fn print_json(checks: &[Check]) -> Result<()> {
                 || (c.severity != Severity::Critical && c.status == Status::Fail)
         })
         .count();
-    let out = json!({
-        "ok": critical == 0,
-        "summary": { "critical_fails": critical, "warnings": warnings, "total": checks.len() },
-        "checks": arr,
-    });
-    println!("{}", serde_json::to_string_pretty(&out)?);
+    let out = crate::output::envelope_ok(
+        json!({
+            "healthy": critical == 0,
+            "summary": { "critical_fails": critical, "warnings": warnings, "total": checks.len() },
+            "checks": arr,
+        }),
+        None,
+    );
+    println!("{}", serde_json::to_string(&out)?);
     Ok(())
 }
 
@@ -1168,6 +1171,7 @@ mod tests {
             label: Some(label.to_string()),
             active_tab_url: None,
             active_tab_title: None,
+            windows: None,
         }
     }
 

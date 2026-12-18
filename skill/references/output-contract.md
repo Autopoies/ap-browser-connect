@@ -1,26 +1,15 @@
 # Output Contract
 
-## Response shape
+## One machine envelope
+
+Every machine-readable command returns the same envelope:
 
 ### Success
 ```json
 {
   "ok": true,
   "data": { /* command-specific */ },
-  "meta": {
-    "operated": { "window_id": 1, "tab_id": 12 },
-    "focus": {
-      "window_id": 1,
-      "window_focused": true,
-      "window_state": "normal",
-      "tab_id": 12,
-      "tab_url": "https://example.com",
-      "tab_title": "Example",
-      "tab_group": null,
-      "matched_operated_target": true
-    },
-    "profile": { "instance_id": "uuid…", "label": "Work" }
-  }
+  "meta": {}
 }
 ```
 
@@ -29,39 +18,127 @@
 {
   "ok": false,
   "error": { "code": "TAB_NOT_FOUND", "message": "no tab with id 99" },
-  "meta": { /* focus snapshot if available */ }
+  "meta": {}
 }
 ```
 
-When the CLI and native host versions differ, `meta` automatically includes `cli_version`, `host_version`, and `version_warning`.
+`meta` carries focus/profile/version diagnostics when available (see below). It is
+always an object; local commands that have no extra metadata return `{}`.
 
-## Non-standard JSON exceptions
+### Selection flags
 
-All browser/extension RPC commands, `tabs list`, `sites list`, and `sites search` return the `{ok, data, meta}` envelope above. A small set of local inspection and multi-profile commands have distinct JSON shapes:
+| Flag | Behavior |
+| --- | --- |
+| (default) | JSON envelope when stdout is piped; human rendering on a TTY |
+| `--json` | Force the JSON envelope even on a TTY; wins over `--human`/`--raw` |
+| `--human` | Human-readable output instead of JSON |
+| `--raw` | For `eval`/`cdp` success responses with `data.result`: print only that value (strings verbatim, other values compact JSON). Failures still print the full envelope |
+| `--format ndjson` | Adapter streaming only: print `data` records one per line instead of the envelope. Never enabled implicitly — pass it explicitly for pipes |
 
-| Command | Top-level JSON shape | Notes |
-|---------|----------------------|-------|
-| `profiles` | `[ { "instance_id", "label", ... } ]` | Bare array of online profiles |
-| `status` | `{ "online": N, "profiles": [...], "partial"?: true, "errors"?: [...] }` | Includes `partial` + `errors` if any profile probe failed |
-| `current` | `{ "profile": "<id\|null>" }` | Active default profile selection |
-| `use <id\|label>` | `{ "ok": true, "selected": "<id>" }` | Switches sticky default profile |
-| `doctor --json` | `{ "ok": bool, "summary": {...}, "checks": [...] }` | Health report |
-| `tabs list` (1 profile or `--profile`) | `{ "ok": true, "data": { "tabs": [...] }, "meta": {...} }` | Extension response for that single profile |
-| `tabs list` (multiple online profiles, no `--profile`) | `{ "ok": true, "data": { "profiles": [ { "instance_id", "label", "tabs": [...] } ], "partial"?: true, "errors"?: [...] }, "meta": {} }` | Concurrent cross-profile aggregation |
+Examples:
+
+```bash
+# Canonical envelope on a TTY
+ap-browser --json google-docs status
+
+# Adapter business payload directly (streaming composition)
+ap-browser hackernews top --limit 5 --format ndjson | jq -r '.title'
+
+# Full envelope for a single adapter call
+ap-browser --json google-docs read --max_chars 200 | jq '.data.content'
+
+# Human-friendly form
+ap-browser status --human
+```
+
+## Command data shapes
+
+All command families use the envelope above. `data` is command-specific:
+
+| Command | `data` shape |
+| --- | --- |
+| Browser/extension RPC commands (`click`, `eval`, `tabs ...`, ...) | Command-specific fields, same as before inside `data` |
+| `tabs list` (1 profile or `--profile`) | `{ "tabs": [...] }` |
+| `tabs list` (multiple online profiles, no `--profile`) | `{ "profiles": [ { "instance_id", "label", "current", "tabs": [...], "windows"?: {...} } ], "partial"?: true, "errors"?: [...] }` with `meta.profile_count` |
+| Site adapters (`<site> <cmd>`) | Adapter-declared object/array; `google-docs read/status` fields live under `data` |
+| `sites list` / `sites search` | Lists/counts for adapters/sites |
+| `sites doc <site>` | Plain markdown text by default; with `--json`, `{ "site", "path", "content" }` (or `{ "site", "found": false, "hint" }`) |
+| `profiles` | `{ "profiles": [ { "instance_id", "label", "active_tab_url", "active_tab_title", "windows"?, "current" } ] }` |
+| `status` | See below |
+| `current` | `{ "current": "<id>" \| null }` |
+| `use <id\|label>` | `{ "current": "<id>", "label": "<label>" }` |
+| `doctor --json` | `{ "healthy": bool, "summary": {...}, "checks": [...] }`; exit code 1 still signals critical failures |
+
+### `status` data
+
+`status` keeps extension-online, default-profile and window-capability facts separate:
+
+```json
+{
+  "online": [
+    {
+      "instance_id": "a1b2c3d4-…",
+      "label": "",
+      "active_tab_url": "https://docs.google.com/…",
+      "windows": { "count": 1, "has_window": true },
+      "current": false
+    }
+  ],
+  "default_profile": {
+    "id": "d5e6f7a8-…",
+    "online": false,
+    "reason": "not_online",
+    "hint": "the saved default profile is not online; inspect `ap-browser status` / `ap-browser profiles` and switch explicitly with `ap-browser use <id|label>`"
+  },
+  "summary": {
+    "extension_online": true,
+    "online_profiles": 1,
+    "profiles_with_window": 1,
+    "usable_window": true
+  }
+}
+```
+
+- `default_profile.reason` is `not_selected`, `not_online` (saved id is offline),
+  or absent when the default is online.
+- When the profile's extension answers `info`, each profile carries
+  `windows: {count, has_window}`. Older extensions omit `windows`.
+- `partial` + `errors` are added if any profile probe failed.
+- `ap-browser` never auto-switches profiles. Use `ap-browser use <id|label>`
+  explicitly.
+
+### Windowless Chrome
+
+If a Chrome profile has the extension online but zero normal windows, tab-targeting
+commands fail with `NO_WINDOW` (exit 4) and a hint to create one explicitly:
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "NO_WINDOW",
+    "message": "Chrome has no open window for this profile. Reopen Chrome or create a window explicitly with `ap-browser tabs new --new-window [url]`; profiles are never switched automatically.",
+    "data": { "hint": "…" }
+  }
+}
+```
+
+`ap-browser tabs new --new-window [url]` is the explicit create-window path.
 
 ## Exit codes
 
 | Code | Error code | Meaning | Agent action |
-|------|-----------|---------|-------------|
+|------|-----------|---------|--------------|
 | 0 | — | success | proceed |
-| 1 | `USAGE_ERROR` | bad CLI arguments | fix args |
+| 1 | `USAGE_ERROR` / `CLI_ERROR` | bad CLI arguments or local error | fix args |
 | 2 | `EXTENSION_NOT_CONNECTED` | socket dial failed | ask user to open Chrome / reload extension |
 | 3 | `TAB_NOT_FOUND` | tab ID doesn't exist | re-list tabs, use correct ID |
-| 4 | `CDP_ERROR` / `JS_EXCEPTION` / `SELECTOR_NO_MATCH` / `STALE_REF` / `TEXT_MISMATCH` / `NOT_VISIBLE` / `NOT_INTERACTABLE` / `ELEMENT_OBSCURED` / `INVALID_SELECTOR` / `DEBUGGER_ATTACH_FAILED` | page-level error | inspect fresh state; fix target or selector |
+| 4 | `CDP_ERROR` / `JS_EXCEPTION` / `SELECTOR_NO_MATCH` / `STALE_REF` / `TEXT_MISMATCH` / `NOT_VISIBLE` / `NOT_INTERACTABLE` / `ELEMENT_OBSCURED` / `INVALID_SELECTOR` / `NO_WINDOW` / `INTERNAL` | page/target-level error | inspect fresh state; for `NO_WINDOW` use `tabs new --new-window` |
 | 5 | `TIMEOUT` | response deadline exceeded | inspect state before retrying an interaction; it may already have executed |
 | 6 | `MULTIPLE_PROFILES` | multiple profiles online, none selected | run `profiles` + `use` |
+| 7 | `OFFLINE` | no online instance/default profile matches | check `status`; do not assume all profiles are offline |
 
-## meta.focus interpretation
+## `meta.focus` interpretation
 
 `meta.focus` is a real-time snapshot of the user's Chrome attention at response time.
 
@@ -96,6 +173,9 @@ When `--tab` is not passed:
 1. Call `chrome.windows.getLastFocused()` → get the focused window
 2. Call `chrome.tabs.query({active: true, windowId: <focused>})` → get active tab of that window
 3. Operate on that tab
+
+If no normal Chrome window exists, tab-targeting commands return `NO_WINDOW`
+instead of leaking Chrome's raw "No current window" as `INTERNAL`.
 
 This means the **user's current tab** — which is usually what you want. If the user switches tabs between your commands, subsequent commands target the new active tab.
 

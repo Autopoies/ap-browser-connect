@@ -16,12 +16,10 @@ import {
 	redactResult,
 	readDomText,
 	readInteractionValue,
-	resolveBatchStepTab,
 	resolveFilterOperationTab,
 	shouldFilterOuterResponse,
 } from "./filter-enforcement.mjs";
 import {
-	buildBatchStepParams,
 	classifyListBehavior,
 	cleanupAutoCreatedTab,
 	clearTabRuntimeState,
@@ -48,6 +46,13 @@ import { createRecordingController, recordingCapabilities } from "./recording.mj
 import { createRecordingGuard } from "./recording-guard.mjs";
 import { runUpload } from "./upload.mjs";
 import { runDrag } from "./drag.mjs";
+import { dispatchKeyInput } from "./keys.mjs";
+import { runBatchSequence } from "./batch-runner.mjs";
+import {
+	createTabForRequest,
+	readSurface,
+	resolveTabForRequest,
+} from "./window-capabilities.mjs";
 
 // Every extension CDP path (including ordinary raw commands) crosses this guard.
 // Save the actual Chrome method before installing target-specific ownership checks.
@@ -721,10 +726,7 @@ async function ensureInstanceId() {
 
 // ─── Native port lifecycle ───────────────────────────────────────────────
 async function buildHelloWithTabs(instance_id, label) {
-	const [activeTab, allTabs] = await Promise.all([
-		chrome.tabs.query({ active: true, currentWindow: true }).then((t) => t[0] || null),
-		chrome.tabs.query({}),
-	]);
+	const surface = await readSurface(chrome);
 	const mapTab = (t) => ({
 		id: t.id,
 		url: t.url,
@@ -735,8 +737,12 @@ async function buildHelloWithTabs(instance_id, label) {
 		label,
 		extension_version: chrome.runtime.getManifest().version,
 		chrome_version: navigator.userAgent,
-		active_tab: activeTab ? mapTab(activeTab) : null,
-		open_tabs: allTabs.map(mapTab),
+		active_tab: surface.active_tab ? mapTab(surface.active_tab) : null,
+		open_tabs: surface.open_tabs.map(mapTab),
+		windows: {
+			count: surface.windows.count,
+			has_window: surface.windows.has_window,
+		},
 	};
 }
 
@@ -993,6 +999,7 @@ async function dispatchUnfiltered(method, params, operatedTab) {
 					label: hello.label,
 					active_tab: hello.active_tab,
 					open_tabs: hello.open_tabs,
+					windows: hello.windows,
 				},
 				meta: await buildMeta(null),
 			};
@@ -1407,9 +1414,8 @@ async function dispatchUnfiltered(method, params, operatedTab) {
 		}
 
 		case "tabs.new": {
-			const props = { active: params.active !== false };
-			if (params.url) props.url = params.url;
-			const tab = await chrome.tabs.create(props);
+			const created = await createTabForRequest(chrome, params);
+			const tab = created.tab;
 			cliCreatedTabs.add(tab.id);
 			const { label } = await ensureInstanceId();
 			return {
@@ -1418,7 +1424,8 @@ async function dispatchUnfiltered(method, params, operatedTab) {
 					id: tab.id,
 					url: tab.url,
 					title: tab.title,
-					window_id: tab.windowId,
+					window_id: created.window_id,
+					created_window: created.created_window,
 					// Which Chrome profile actually owns this new tab — makes
 					// wrong-profile opens visible the moment they happen.
 					profile: label || null,
@@ -1520,99 +1527,23 @@ async function dispatchUnfiltered(method, params, operatedTab) {
 				enabled: true,
 			});
 			try {
-				const SPECIAL_KEYS = {
-					Enter: { code: "Enter", key: "Enter", vk: 13, text: "\r" },
-					Tab: { code: "Tab", key: "Tab", vk: 9, text: "\t" },
-					Escape: { code: "Escape", key: "Escape", vk: 27, text: "\x1b" },
-					Backspace: { code: "Backspace", key: "Backspace", vk: 8, text: "\b" },
-					Delete: { code: "Delete", key: "Delete", vk: 46, text: "" },
-					ArrowUp: { code: "ArrowUp", key: "ArrowUp", vk: 38, text: "" },
-					ArrowDown: { code: "ArrowDown", key: "ArrowDown", vk: 40, text: "" },
-					ArrowLeft: { code: "ArrowLeft", key: "ArrowLeft", vk: 37, text: "" },
-					ArrowRight: {
-						code: "ArrowRight",
-						key: "ArrowRight",
-						vk: 39,
-						text: "",
-					},
-					Home: { code: "Home", key: "Home", vk: 36, text: "" },
-					End: { code: "End", key: "End", vk: 35, text: "" },
-					PageUp: { code: "PageUp", key: "PageUp", vk: 33, text: "" },
-					PageDown: { code: "PageDown", key: "PageDown", vk: 34, text: "" },
-					Space: { code: "Space", key: " ", vk: 32, text: " " },
+				const result = await dispatchKeyInput(keyInput, (method, payload) =>
+					chrome.debugger.sendCommand({ tabId: tab.id }, method, payload),
+				);
+				return {
+					ok: true,
+					// `pressed` is kept for compatibility, but dispatch is not proof
+					// the page acted on the key — `dispatched` states that limit.
+					data: { pressed: keyInput, dispatched: true, mode: result.mode, events: result.events || 0 },
+					meta: await buildMeta({ window_id: tab.windowId, tab_id: tab.id }),
 				};
-
-				const MODIFIER_VK = { Control: 17, Shift: 16, Alt: 18, Meta: 91 };
-
-				if (SPECIAL_KEYS[keyInput]) {
-					const k = SPECIAL_KEYS[keyInput];
-					await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.dispatchKeyEvent", {
-						type: "keyDown",
-						code: k.code,
-						key: k.key,
-						windowsVirtualKeyCode: k.vk,
-						text: k.text || undefined,
-					});
-					await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.dispatchKeyEvent", {
-						type: "keyUp",
-						code: k.code,
-						key: k.key,
-						windowsVirtualKeyCode: k.vk,
-					});
-				} else if (keyInput.includes("+")) {
-					const parts = keyInput.split("+").map((s) => s.trim());
-					const mainKey = parts[parts.length - 1];
-					const modifiers = parts.slice(0, -1);
-					const mainVK =
-						mainKey.length === 1 ? mainKey.toUpperCase().charCodeAt(0) : MODIFIER_VK[mainKey] || 0;
-
-					const modParams = {};
-					for (const m of modifiers) {
-						if (m === "Control") modParams.controlKey = true;
-						else if (m === "Shift") modParams.shiftKey = true;
-						else if (m === "Alt") modParams.altKey = true;
-						else if (m === "Meta") modParams.metaKey = true;
-					}
-
-					await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.dispatchKeyEvent", {
-						type: "keyDown",
-						code: "Key" + mainKey.toUpperCase()[0],
-						key: mainKey,
-						windowsVirtualKeyCode: mainVK,
-						...modParams,
-					});
-					await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.dispatchKeyEvent", {
-						type: "keyUp",
-						code: "Key" + mainKey.toUpperCase()[0],
-						key: mainKey,
-						windowsVirtualKeyCode: mainVK,
-						...modParams,
-					});
-				} else if (keyInput.length === 1) {
-					await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.dispatchKeyEvent", {
-						type: "keyDown",
-						key: keyInput,
-						text: keyInput,
-					});
-					await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.dispatchKeyEvent", {
-						type: "keyUp",
-						key: keyInput,
-					});
-				} else {
-					await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.insertText", {
-						text: keyInput,
-					});
-				}
+			} catch (e) {
+				throw Object.assign(e, { code: e.code || "CDP_ERROR" });
 			} finally {
 				await chrome.debugger
 					.sendCommand({ tabId: tab.id }, "Emulation.setFocusEmulationEnabled", { enabled: false })
 					.catch(() => {});
 			}
-			return {
-				ok: true,
-				data: { pressed: keyInput },
-				meta: await buildMeta({ window_id: tab.windowId, tab_id: tab.id }),
-			};
 		}
 
 		case "wait": {
@@ -1880,7 +1811,11 @@ async function dispatchUnfiltered(method, params, operatedTab) {
 				},
 			);
 			if (exceptionDetails) {
-				throw Object.assign(new Error(exceptionDetails.text || "JS exception"), {
+				const message =
+					exceptionDetails.exception?.description ||
+					exceptionDetails.text ||
+					"JS exception";
+				throw Object.assign(new Error(message), {
 					code: "JS_EXCEPTION",
 				});
 			}
@@ -1897,6 +1832,13 @@ async function dispatchUnfiltered(method, params, operatedTab) {
 			const shouldKeepTab = params._auto_tab?.keep_tab === true;
 			let domainCandidateWarning = null;
 			let existingCandidates = [];
+			const state = {
+				operatedTab,
+				tabId: params.tab_id ?? null,
+				filters: Array.isArray(params._filters) ? params._filters : null,
+				lastTab: null,
+				filterMeta: null,
+			};
 
 			// Adapter auto-tab: adapter commands send _auto_tab = {domain} when
 			// no explicit --tab was given. If the operated tab is unscriptable
@@ -1921,10 +1863,11 @@ async function dispatchUnfiltered(method, params, operatedTab) {
 						}
 					} catch (_) {}
 
-					const created = await chrome.tabs.create({
+					const createdResult = await createTabForRequest(chrome, {
 						url: `https://${params._auto_tab.domain}`,
 						active: false,
 					});
+					const created = createdResult.tab;
 					cliCreatedTabs.add(created.id);
 					autoCreatedTabId = created.id;
 					// Wait for the fresh tab to finish loading before executing
@@ -1946,59 +1889,35 @@ async function dispatchUnfiltered(method, params, operatedTab) {
 						}, 8000); // fallback timeout
 					});
 					operatedTab = created;
+					state.operatedTab = created;
 					params.tab_id = created.id;
+					state.tabId = created.id;
 				}
 			}
 			try {
-				const results = [];
-				let lastTab = null;
-				let batchFilterMetadata = null;
-				// CLI-style aliases → extension method names (agents write `state`,
-				// the extension dispatches `state.snapshot`).
-				const METHOD_ALIASES = {
-					state: "state.snapshot",
-					download: "download.browser",
-				};
-				for (const step of steps) {
-					const stepMethod = METHOD_ALIASES[step.method || step.cmd] || step.method || step.cmd;
-					var stepParams = buildBatchStepParams(step, params.tab_id);
-					if (Array.isArray(params._filters)) stepParams._filters = params._filters;
-					try {
-						const isMeta = stepMethod === "ping" || stepMethod === "info";
-						if (!isMeta) {
-							lastTab = null;
-							lastTab = await resolveBatchStepTab(stepMethod, stepParams, resolveTab);
-							if (lastTab) {
-								cancelPendingRestore(lastTab.id);
-								await ensureDebugger(lastTab.id);
-								try {
-									await swapFaviconToSparkle(lastTab.id);
-								} catch (_) {}
-							}
-						}
-						const r = await dispatch(stepMethod, stepParams, lastTab || operatedTab);
-						const stepResult = { ok: true, data: r.data };
-						if (r.meta?.filters) {
-							stepResult.meta = { filters: r.meta.filters };
-							batchFilterMetadata = mergeFilterMetadata(batchFilterMetadata, r.meta.filters);
-						}
-						results.push(stepResult);
-					} catch (e) {
-						const stepResult = {
-							ok: false,
-							error: {
-								code: e.code || "INTERNAL",
-								message: e.message || String(e),
-							},
-						};
-						if (e.filterMeta) {
-							stepResult.meta = { filters: e.filterMeta };
-							batchFilterMetadata = mergeFilterMetadata(batchFilterMetadata, e.filterMeta);
-						}
-						results.push(stepResult);
-						if (params.stop_on_error !== false) break;
-					}
-				}
+				const outcome = await runBatchSequence(steps, state, {
+					resolveTab,
+					prepareTab: async (tab) => {
+						cancelPendingRestore(tab.id);
+						await ensureDebugger(tab.id);
+						try {
+							await swapFaviconToSparkle(tab.id);
+						} catch (_) {}
+					},
+					dispatchStep: (method, stepParams, tab) => dispatch(method, stepParams, tab),
+					evaluate: async (tab, expression) => {
+						await ensureDebugger(tab.id);
+						const evaluated = await chrome.debugger.sendCommand(
+							{ tabId: tab.id },
+							"Runtime.evaluate",
+							{ expression, returnByValue: true, awaitPromise: true },
+						);
+						return runtimeEvaluateValue(evaluated);
+					},
+					mergeFilters: mergeFilterMetadata,
+				});
+				const results = outcome.results;
+				const lastTab = state.lastTab;
 				const meta = lastTab
 					? await buildMeta({ window_id: lastTab.windowId, tab_id: lastTab.id })
 					: await buildMeta(null);
@@ -2016,7 +1935,7 @@ async function dispatchUnfiltered(method, params, operatedTab) {
 						: `Multiple tabs for '${params._auto_tab?.domain}' found. Reuse with '--tab <id>' or clean up with 'tabs close <id>'.`;
 				}
 
-				return attachFilterMetadata({ ok: true, data: { results }, meta }, batchFilterMetadata);
+				return attachFilterMetadata({ ok: true, data: { results }, meta }, state.filterMeta);
 			} finally {
 				if (autoCreatedTabId != null && !shouldKeepTab) {
 					cliClosedTabs.add(autoCreatedTabId);
@@ -2604,14 +2523,7 @@ async function toggleAnnotation() {
 
 // Resolve target tab: explicit tab_id, else active tab of last focused window.
 async function resolveTab(params) {
-	if (params.tab_id != null) {
-		const t = await chrome.tabs.get(params.tab_id);
-		return t;
-	}
-	const win = await chrome.windows.getLastFocused();
-	const tabs = await chrome.tabs.query({ active: true, windowId: win.id });
-	if (!tabs[0]) throw Object.assign(new Error("no active tab"), { code: "TAB_NOT_FOUND" });
-	return tabs[0];
+	return resolveTabForRequest(chrome, params);
 }
 
 // Host without scheme/port/www. Used to compare the operated tab against an

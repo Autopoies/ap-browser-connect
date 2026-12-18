@@ -16,6 +16,8 @@ Full parameter details, flags, and examples for the command surface.
 | `--tab <ID>` | integer | Operate on a specific tab (default: active tab of focused window) |
 | `--window <ID>` | integer | Restrict to a window |
 | `--human` | flag | Human-readable output instead of JSON |
+| `--json` | flag | Force the canonical `{ok, data, meta}` JSON envelope even on a TTY |
+| `--format ndjson` | flag | Explicit NDJSON streaming for adapter commands (never implicit) |
 | `--timeout <secs>` | integer | Response timeout (default 30, maximum 3600). Works on every command incl. adapters and dev; overrides an adapter's own `timeout`. |
 
 Global flags work **before or after the command** — `ap-browser --tab 5 goto <url>` and `ap-browser goto <url> --tab 5` are equivalent (this includes adapter commands like `ap-browser --tab 5 hackernews top`).
@@ -36,19 +38,28 @@ ap-browser ping
 
 ### `status`
 
-Lists how many extension instances are online and their active tabs.
+Shows online extension instances, each instance's window capability, and the
+separate state of the saved default profile (`default_profile`), plus a
+`summary` (`extension_online`, `online_profiles`, `profiles_with_window`,
+`usable_window`).
 
 ```bash
 ap-browser status
+ap-browser --json status
 ```
+
+If the default profile is offline while another profile is online, `status`
+reports `default_profile.online: false, reason: "not_online"` — it never
+switches profiles automatically.
 
 ### `profiles`
 
 Enumerates all online Chrome profiles by scanning `/tmp/ap-browser-*.sock`.
+Returns the canonical envelope with `data.profiles`:
 
 ```bash
 ap-browser profiles
-# → [{"instance_id":"a1b2…","label":"Work","active_tab_url":"https://slack.com","active_tab_title":"#general"}]
+# → {"ok":true,"data":{"profiles":[{"instance_id":"a1b2…","label":"Work",…}]},"meta":{}}
 ```
 
 ### `use <instance_id|label>`
@@ -90,9 +101,14 @@ Create a new tab. Optional URL.
 ```bash
 ap-browser tabs new
 ap-browser tabs new "https://example.com"
+ap-browser tabs new --new-window "https://example.com"  # explicit new window
 ```
 
-Returns `{id, url, title, window_id}`.
+If the extension is online in a Chrome profile with no open window, `tabs new`
+returns `NO_WINDOW` instead of `INTERNAL`; pass `--new-window` to create a
+window explicitly (profiles are never switched automatically).
+
+Returns `{id, url, title, window_id, created_window, profile}`.
 
 ### `tabs close <ID>`
 
