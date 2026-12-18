@@ -10,14 +10,25 @@ The user may have multiple Chrome profiles open simultaneously (e.g. "Work" and 
 ap-browser profiles
 ```
 
-Returns an array of online profiles:
+Returns the canonical envelope with `data.profiles`:
 
 ```json
-[
-  {"instance_id":"a1b2…","label":"Work","active_tab_url":"https://slack.com","active_tab_title":"#general"},
-  {"instance_id":"c3d4…","label":"Personal","active_tab_url":"https://gmail.com","active_tab_title":"Inbox"}
-]
+{
+  "ok": true,
+  "data": {
+    "profiles": [
+      {"instance_id":"a1b2…","label":"Work","active_tab_url":"https://slack.com","active_tab_title":"#general","windows":{"count":1,"has_window":true},"current":false},
+      {"instance_id":"c3d4…","label":"Personal","active_tab_url":"https://gmail.com","active_tab_title":"Inbox","windows":{"count":1,"has_window":true},"current":false}
+    ]
+  },
+  "meta": {}
+}
 ```
+
+`ap-browser status` additionally separates the saved default profile state
+(`default_profile`: online/not_online/not_selected) from extension-online and
+usable-window summaries. If no window exists, `tabs new` returns `NO_WINDOW`
+with a `--new-window` hint; profiles are never switched automatically.
 
 If the array is empty → extension not running. Ask user to open Chrome.
 

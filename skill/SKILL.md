@@ -90,10 +90,13 @@ connection or wrong executable can each be responsible:
    a WebGL-heavy page's renderer is responsive.
 
 **Check the profile before login-dependent work.** Multiple Chrome profiles
-may be online. `ap-browser status` marks the current one with `*` (and every
-response carries `meta.profile.label`); `tabs new` reports `data.profile`. If
-the site's login lives in another profile: `ap-browser use <label>`, or pass
-`--profile <label|instance_id>` (position flexible: leading or trailing).
+may be online. `ap-browser status` shows each profile's window capability and a
+separate `default_profile` state (online / not_online / not_selected), so an
+offline saved default is not confused with an offline extension; profiles are
+never switched automatically. If the site's login lives in another profile:
+`ap-browser use <label>` or pass `--profile <label|instance_id>` (position
+flexible: leading or trailing). `tabs new` returns `NO_WINDOW` if the profile
+has no window — pass `--new-window` to create one explicitly.
 
 ## Quick start
 
@@ -149,7 +152,7 @@ rules vs **59 calls / 229s** with the anti-patterns above.
 | Group | Command | What it does |
 | ------- | --------- | ------------- |
 | **Meta** | `ping` | health check |
-| | `status` | how many instances online |
+| | `status` | online instances, saved-default state, usable window |
 | | `profiles` | list online Chrome profiles |
 | | `use <id\|label>` | set default profile |
 | **Tabs** | `tabs list` | list open tabs (filter/group/window) |
@@ -274,13 +277,13 @@ ap-browser tabs close $T   # close once, after all adapters done
 
 ## Output at a glance
 
-Browser/extension RPC commands and site/tab queries return the `{ok, data, meta}` JSON envelope on stdout — **including failures** (offline, transport, usage errors print `{"ok":false,"error":{"code":...}}`), so `json.load`/`jq` never see empty or invalid output:
+Browser/extension RPC commands, local inspection commands (`status`, `profiles`, `current`, `use`), site/tab queries and `doctor --json` all return the same `{ok, data, meta}` JSON envelope on stdout — **including failures** (offline, transport, usage errors print `{"ok":false,"error":{"code":...}}`), so `json.load`/`jq` never see empty or invalid output. Piped output defaults to the envelope; `--json` forces it on a TTY and `--format ndjson` is the explicit streaming opt-in.
 
 ```json
 {"ok": true, "data": {...}, "meta": {"focus": {"matched_operated_target": true}}}
 ```
 
-See [output-contract.md](references/output-contract.md) for the full contract and documented exceptions (`profiles`, `status`, `current`, `use`, `doctor --json`, and single-profile `data.tabs` vs multi-profile `data.profiles[].tabs` on `tabs list`).
+See [output-contract.md](references/output-contract.md) for the full contract, `status` default-profile/window fields, `NO_WINDOW`, and examples (single-profile `data.tabs` vs multi-profile `data.profiles[].tabs` on `tabs list`; `sites doc --json`).
 
 **`--raw`** (global flag): on success with a `data.result` (eval/cdp), print only that value — strings verbatim, everything else compact JSON. Failures still print the full envelope. This replaces wrapper scripts like `python3 -c 'json.load(...)['data']['result']'`:
 
@@ -294,7 +297,7 @@ ap-browser eval '1+1' --raw                    # → 2
 | 0 | success |
 | 2 | usage error (clap; JSON envelope has `code: "USAGE"`) |
 | 3 | tab not found |
-| 4 | selector/JS error → fix CSS or JS |
+| 4 | selector/JS error or `NO_WINDOW` → fix CSS/JS, or use `tabs new --new-window` |
 | 5 | timeout → retry or check page |
 | 6 | multiple profiles → run `profiles` + `use` |
 | 7 | offline / transport (`code: "OFFLINE"`) → retry with `--wait-online`, then ask user to open Chrome |

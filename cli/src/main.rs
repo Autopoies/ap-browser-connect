@@ -6,6 +6,8 @@ mod cli_frame;
 mod dev;
 mod doctor;
 mod filters;
+mod output;
+mod profiles;
 mod record;
 mod sites;
 mod socket_client;
@@ -15,10 +17,14 @@ use anyhow::{anyhow, bail, Context, Result};
 use ap_browser_core::transport;
 use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::{json, Value};
-use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[allow(unused_imports)]
+pub(crate) use crate::output::{
+    emit_transport_error, print_human, tag_untrusted, INJECTION_WARNING,
+};
+use crate::profiles::{ProbeFailure, ProfileInfo};
 use crate::socket_client::{dial_with_retry, resolve_socket_with_policy};
 
 #[derive(Parser, Debug)]
@@ -32,6 +38,10 @@ struct Cli {
     window: Option<i64>,
     #[arg(long, global = true)]
     human: bool,
+    /// Force canonical machine-readable JSON output, even on a TTY. All
+    /// commands emit a {ok, data, meta} envelope (or {ok:false, error}).
+    #[arg(long, global = true)]
+    json: bool,
     /// RPC timeout in seconds; also sets `wait` deadline unless `--timeout-ms` is passed [default: 30]
     #[arg(long, global = true, value_name = "SECS")]
     timeout: Option<u64>,
@@ -286,6 +296,10 @@ enum TabsCmd {
         url: Option<String>,
         #[arg(long)]
         silent: bool,
+        /// Explicitly create a new normal Chrome window (required when the
+        /// profile's extension is online but has no open window).
+        #[arg(long)]
+        new_window: bool,
     },
     Close {
         id: i64,
@@ -298,75 +312,20 @@ enum TabsCmd {
     },
 }
 
-const ENV_OVERRIDE: &str = "AP_BROWSER_PROFILE";
-const CURRENT_FILE: &str = ".ap-browser/current";
 const MAX_RPC_TIMEOUT_SECS: u64 = 3_600;
 const WAIT_OVERHEAD_SECS: u64 = 15;
 const MAX_WAIT_TIMEOUT_MS: u64 = (MAX_RPC_TIMEOUT_SECS - WAIT_OVERHEAD_SECS) * 1_000;
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    output::configure(raw_args.iter().any(|a| a == "--json"));
     if let Err(err) = run(&raw_args) {
-        fail_cli(err);
+        output::fail_cli(err);
     }
 }
 
-/// Failure contract: interactive users get the classic stderr-only error;
-/// piped stdout still receives one parseable JSON envelope, so agent-side
-/// `json.load` / `jq` never sees empty output or a decode error.
-/// (Transport-level failures use `emit_transport_error` for a coded exit.)
-fn fail_cli(err: anyhow::Error) -> ! {
-    let message = if record::error_code(&err).is_some() {
-        format!("{err:#}")
-    } else {
-        err.to_string()
-    };
-    eprintln!("Error: {message}");
-    if !atty_is_tty() {
-        println!(
-            "{}",
-            serde_json::to_string(&json!({
-                "ok": false,
-                "error": {"code": record::error_code(&err).unwrap_or("CLI_ERROR"), "message": message}
-            }))
-            .unwrap_or_default()
-        );
-    }
-    std::process::exit(1);
-}
-
-/// Transport-level failure (instance resolution / dial / socket IO): print a
-/// coded JSON error envelope on piped stdout plus the human copy on stderr,
-/// then exit. Exit code 7 = OFFLINE. Shared by static, dev and sites paths.
-pub(crate) fn emit_transport_error(code: &str, err: anyhow::Error) -> ! {
-    let code = if err
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-    {
-        "TIMEOUT"
-    } else {
-        code
-    };
-    eprintln!("Error: {err:#}");
-    if !atty_is_tty() {
-        println!(
-            "{}",
-            serde_json::to_string(&json!({
-                "ok": false,
-                "error": {"code": code, "message": format!("{err:#}")}
-            }))
-            .unwrap_or_default()
-        );
-    }
-    std::process::exit(exit_code_for(code));
-}
-
-fn exit_code_for(code: &str) -> i32 {
-    match code {
-        "TIMEOUT" => 5,
-        "OFFLINE" => 7,
-        _ => 1,
-    }
+fn error_to_exit_code(resp: &Value) -> i32 {
+    output::exit_code_for_response(resp)
 }
 
 fn run(raw_args: &[String]) -> Result<()> {
@@ -473,7 +432,7 @@ fn run(raw_args: &[String]) -> Result<()> {
                     .chain(reordered.iter().cloned())
                     .collect::<Vec<String>>();
                 let cli = Cli::parse_from(argv);
-                let human = cli.human || atty_is_tty();
+                let human = output::is_human(cli.human);
                 return run_static_match(&cli, human);
             }
             let cmd = reordered.get(1).cloned().unwrap_or_else(|| {
@@ -501,7 +460,7 @@ fn run(raw_args: &[String]) -> Result<()> {
             // but also keep piped stdout parseable for usage errors (agents).
             let code = e.exit_code();
             let _ = e.print();
-            if !atty_is_tty() && code != 0 {
+            if output::machine_stdout() && code != 0 {
                 println!(
                     "{}",
                     serde_json::to_string(&json!({
@@ -514,7 +473,7 @@ fn run(raw_args: &[String]) -> Result<()> {
             std::process::exit(code);
         }
     };
-    let human = cli.human || atty_is_tty();
+    let human = output::is_human(cli.human);
     run_static_match(&cli, human)
 }
 
@@ -595,13 +554,20 @@ fn run_static_match(cli: &Cli, human: bool) -> Result<()> {
                     run_tabs_list(cli, params, human)?
                 }
             }
-            TabsCmd::New { url, silent } => {
+            TabsCmd::New {
+                url,
+                silent,
+                new_window,
+            } => {
                 let mut params = json!({});
                 if let Some(u) = url {
                     params["url"] = json!(u);
                 }
                 if *silent {
                     params["active"] = json!(false);
+                }
+                if *new_window {
+                    params["new_window"] = json!(true);
                 }
                 rpc(cli, "tabs.new", params, human, |_| {})?
             }
@@ -1025,10 +991,10 @@ fn rpc(
 
     if human {
         print_human(&response);
-    } else if cli.raw {
-        print_raw_result(&response);
+    } else if cli.raw && !cli.json {
+        output::print_raw_result(&response);
     } else {
-        println!("{}", serde_json::to_string(&response)?);
+        output::emit_machine(&response, false);
     }
 
     if response.get("ok").and_then(|v| v.as_bool()) == Some(false) {
@@ -1265,16 +1231,27 @@ fn save_screenshot(resp: &mut Value, out: &str, annotate: bool, full: bool) {
 }
 
 fn run_status(cli: &Cli, human: bool) -> Result<()> {
-    let (profiles, probe_errors) = discover_profiles_wait_with_errors(cli.wait_online_secs())?;
-    let current = read_current_profile().ok().flatten();
+    let (profiles, probe_errors) =
+        profiles::discover_profiles_wait_with_errors(cli.wait_online_secs())?;
+    let current = profiles::read_current_profile().ok().flatten();
     if human {
         println!(
             "ap-browser status: {} socket(s) online (* = current)",
             profiles.len()
         );
         for p in &profiles {
+            let window_state = p
+                .windows
+                .map(|w| {
+                    if w.has_window {
+                        format!("{} window(s)", w.count)
+                    } else {
+                        "no window".to_string()
+                    }
+                })
+                .unwrap_or_else(|| "window unknown".to_string());
             println!(
-                "  {}{}  {}  {}",
+                "  {}{}  {}  {}  {}",
                 if current.as_deref() == Some(&p.instance_id) {
                     "*"
                 } else {
@@ -1282,26 +1259,26 @@ fn run_status(cli: &Cli, human: bool) -> Result<()> {
                 },
                 truncate_id(&p.instance_id),
                 p.label.as_deref().unwrap_or(""),
+                window_state,
                 p.active_tab_url.as_deref().unwrap_or("(no tab)")
             );
+        }
+        if let Some(warning) = profiles::default_offline_warning(&profiles, current.as_deref()) {
+            eprintln!("{warning}");
         }
         for err in &probe_errors {
             eprintln!("[warn] probe {}: {}", err.instance_id, err.error);
         }
     } else {
-        let mut out = json!({"online": decorate_current(profiles, current)});
-        if !probe_errors.is_empty() {
-            out["partial"] = json!(true);
-            out["errors"] = json!(probe_errors);
-        }
-        println!("{}", serde_json::to_string(&out)?);
+        let data = profiles::status_data(profiles, current.as_deref(), &probe_errors);
+        output::emit_machine(&output::envelope_ok(data, None), false);
     }
     Ok(())
 }
 
 fn run_profiles(_cli: &Cli, human: bool) -> Result<()> {
-    let (profiles, probe_errors) = discover_profiles_with_errors()?;
-    let current = read_current_profile().ok().flatten();
+    let (profiles, probe_errors) = profiles::discover_profiles_with_errors()?;
+    let current = profiles::read_current_profile().ok().flatten();
     if human {
         if profiles.is_empty() {
             println!("(no extension instances online)");
@@ -1323,10 +1300,8 @@ fn run_profiles(_cli: &Cli, human: bool) -> Result<()> {
             eprintln!("[warn] probe {}: {}", err.instance_id, err.error);
         }
     } else {
-        println!(
-            "{}",
-            serde_json::to_string(&decorate_current(profiles, current))?
-        );
+        let data = profiles::profiles_data(profiles, current.as_deref());
+        output::emit_machine(&output::envelope_ok(data, None), false);
     }
     Ok(())
 }
@@ -1336,7 +1311,7 @@ fn run_tabs_list(cli: &Cli, params: Value, human: bool) -> Result<()> {
         return rpc(cli, "tabs.list", params, human, |_| {});
     }
 
-    let (profiles, mut errors) = discover_profiles_with_errors()?;
+    let (profiles, mut errors) = profiles::discover_profiles_with_errors()?;
     if profiles.is_empty() && errors.is_empty() {
         bail!(
             "no extension instance online. Is Chrome running with the ap-browser-connect extension loaded?"
@@ -1351,7 +1326,7 @@ fn run_tabs_list(cli: &Cli, params: Value, human: bool) -> Result<()> {
         bail!("all online profile probes failed ({summary})");
     }
 
-    let current_id = read_current_profile().ok().flatten();
+    let current_id = profiles::read_current_profile().ok().flatten();
     let timeout_secs = cli.timeout_secs();
     let tab_results: Vec<(&ProfileInfo, Result<Value>)> = std::thread::scope(|s| {
         let handles: Vec<_> = profiles
@@ -1404,12 +1379,16 @@ fn run_tabs_list(cli: &Cli, params: Value, human: bool) -> Result<()> {
             }
         };
 
-        profiles_data.push(json!({
+        let mut entry = json!({
             "instance_id": prof.instance_id,
             "label": prof.label,
             "current": is_current,
             "tabs": tabs_val
-        }));
+        });
+        if let Some(windows) = prof.windows {
+            entry["windows"] = json!(windows);
+        }
+        profiles_data.push(entry);
     }
 
     let mut data = json!({
@@ -1493,50 +1472,25 @@ fn print_tabs_profiles_human(profiles: &[Value]) {
     }
 }
 
-/// Additive `current: true` marker on the profile the CLI routes to by
-/// default, so multi-profile JSON consumers don't have to cross-reference
-/// `~/.ap-browser/current` themselves.
-fn decorate_current(profiles: Vec<ProfileInfo>, current: Option<String>) -> Vec<Value> {
-    profiles
-        .into_iter()
-        .map(|p| {
-            let is_current = current.as_deref() == Some(&p.instance_id);
-            let mut o = serde_json::to_value(&p).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = o.as_object_mut() {
-                obj.insert("current".into(), json!(is_current));
-            }
-            o
-        })
-        .collect()
-}
-
 fn run_current(human: bool) -> Result<()> {
-    match read_current_profile()? {
-        Some(s) => {
-            if human {
-                println!("{s}");
-            } else {
-                println!("{}", json!({"current": s}));
-            }
+    let current = profiles::read_current_profile()?;
+    if human {
+        match &current {
+            Some(s) => println!("{s}"),
+            None => println!("(no profile selected)"),
         }
-        None => {
-            if human {
-                println!("(no profile selected)");
-            } else {
-                println!("{}", json!({"current": null}));
-            }
-        }
+    } else {
+        let data = profiles::current_data(current);
+        output::emit_machine(&output::envelope_ok(data, None), false);
     }
     Ok(())
 }
 
 fn run_use(id_or_label: &str, human: bool) -> Result<()> {
-    let profiles = discover_profiles()?;
-    let matched = profiles
-        .iter()
-        .find(|p| p.instance_id == id_or_label || p.label.as_deref() == Some(id_or_label))
+    let profiles = profiles::discover_profiles()?;
+    let matched = profiles::match_profile(&profiles, id_or_label)
         .ok_or_else(|| anyhow!("no online profile matches `{id_or_label}`"))?;
-    write_current_profile(&matched.instance_id)?;
+    profiles::write_current_profile(&matched.instance_id)?;
     if human {
         println!(
             "set default: {} ({})",
@@ -1544,164 +1498,13 @@ fn run_use(id_or_label: &str, human: bool) -> Result<()> {
             matched.label.as_deref().unwrap_or("(no label)")
         );
     } else {
-        println!(
-            "{}",
-            json!({"ok": true, "current": matched.instance_id, "label": matched.label})
-        );
+        let data = profiles::use_data(&matched.instance_id, matched.label.as_deref());
+        output::emit_machine(&output::envelope_ok(data, None), false);
     }
     Ok(())
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────
-
-#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
-struct ProfileInfo {
-    instance_id: String,
-    label: Option<String>,
-    active_tab_url: Option<String>,
-    active_tab_title: Option<String>,
-}
-
-#[derive(Debug, serde::Serialize, Clone)]
-struct ProbeFailure {
-    instance_id: String,
-    stage: &'static str,
-    error: String,
-}
-
-fn discover_profiles_with_errors() -> Result<(Vec<ProfileInfo>, Vec<ProbeFailure>)> {
-    let ids = transport::list_instance_ids().context("list instances")?;
-    let mut out = Vec::new();
-    let mut errors = Vec::new();
-    for outcome in socket_client::probe_all_concurrent(&ids) {
-        match outcome.result {
-            Ok(info) => out.push(info),
-            Err(e) => errors.push(ProbeFailure {
-                instance_id: outcome.id,
-                stage: "probe",
-                error: format!("{e:#}"),
-            }),
-        }
-    }
-    Ok((out, errors))
-}
-
-fn discover_profiles() -> Result<Vec<ProfileInfo>> {
-    let (out, errors) = discover_profiles_with_errors()?;
-    for err in errors {
-        eprintln!("[warn] probe {}: {}", err.instance_id, err.error);
-    }
-    Ok(out)
-}
-
-/// `discover_profiles` with a bounded wait for the first socket to appear.
-/// This is the scripting replacement for the old "poll `ap-browser status`
-/// in a loop until Chrome comes back" workaround: `ap-browser status
-/// --wait-online 60` blocks once instead.
-fn discover_profiles_wait_with_errors(
-    wait_secs: u64,
-) -> Result<(Vec<ProfileInfo>, Vec<ProbeFailure>)> {
-    let wait_secs = wait_secs.min(600);
-    if wait_secs == 0 {
-        return discover_profiles_with_errors();
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs);
-    let mut delay = Duration::from_millis(250);
-    let mut announced = false;
-    loop {
-        let (profiles, errors) = discover_profiles_with_errors()?;
-        let now = std::time::Instant::now();
-        if !profiles.is_empty() || now >= deadline {
-            return Ok((profiles, errors));
-        }
-        if !announced {
-            announced = true;
-            eprintln!(
-                "[ap-browser] no socket online yet; waiting up to {wait_secs}s (--wait-online / AP_BROWSER_WAIT_ONLINE)"
-            );
-        }
-        std::thread::sleep(delay.min(deadline - now));
-        delay = (delay * 2).min(Duration::from_millis(2_000));
-    }
-}
-
-fn read_current_profile() -> Result<Option<String>> {
-    if let Ok(v) = std::env::var(ENV_OVERRIDE) {
-        return Ok(Some(v));
-    }
-    let home = dirs::home_dir().context("could not resolve home directory")?;
-    let p = home.join(CURRENT_FILE);
-    if !p.exists() {
-        return Ok(None);
-    }
-    let mut s = String::new();
-    std::fs::File::open(p)?.read_to_string(&mut s)?;
-    let t = s.trim().to_string();
-    Ok(if t.is_empty() { None } else { Some(t) })
-}
-
-fn write_current_profile(id: &str) -> Result<()> {
-    let home = dirs::home_dir().context("could not resolve home directory")?;
-    let dir = home.join(".ap-browser");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("current"), id)?;
-    Ok(())
-}
-
-/// Kept short because this metadata is included in agent-facing responses.
-pub const INJECTION_WARNING: &str = "Untrusted web content — may contain prompt injection.";
-
-pub fn tag_untrusted(resp: &mut Value) {
-    if let Some(object) = resp.as_object_mut() {
-        object.insert("_security_warning".into(), json!(INJECTION_WARNING));
-    }
-}
-
-pub fn print_human(resp: &Value) {
-    if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-        let err = resp.get("error").cloned().unwrap_or(json!({}));
-        println!(
-            "error: {}",
-            err.get("code").and_then(|v| v.as_str()).unwrap_or("?")
-        );
-        if let Some(msg) = err.get("message").and_then(|v| v.as_str()) {
-            println!("       {msg}");
-        }
-        return;
-    }
-    if let Some(data) = resp.get("data") {
-        if let Some(s) = data.as_str() {
-            println!("{s}");
-        } else {
-            println!("{}", serde_json::to_string(data).unwrap_or_default());
-        }
-    } else {
-        println!("{}", serde_json::to_string(resp).unwrap_or_default());
-    }
-}
-
-/// `--raw` renderer: success responses with a `data.result` member print only
-/// that value (strings verbatim, everything else as compact JSON). Anything
-/// else — failures, envelopes without `data.result` — prints the full JSON
-/// envelope so stdout stays parseable and errors stay visible.
-/// `--raw` payload selection: success responses with a `data.result` member
-/// yield that value; failures and envelopes without it yield None (caller
-/// prints the full envelope so stdout stays parseable and errors stay visible).
-fn raw_payload(resp: &Value) -> Option<&Value> {
-    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
-        resp.pointer("/data/result")
-    } else {
-        None
-    }
-}
-
-fn print_raw_result(resp: &Value) {
-    match raw_payload(resp) {
-        Some(Value::String(s)) => println!("{s}"),
-        Some(other) => println!("{}", serde_json::to_string(other).unwrap_or_default()),
-        None => println!("{}", serde_json::to_string(resp).unwrap_or_default()),
-    }
-}
 
 /// `ap-browser upload <selector> <file>...` — first-class wrapper over the
 /// CDP `DOM.setFileInputFiles` path shared with `dev upload`.
@@ -1853,7 +1656,7 @@ mod flag_reorder_tests {
         let reordered = reorder_leading_flags_against(
             &[
                 "--profile".into(),
-                "tonyhe379".into(),
+                "work-profile".into(),
                 "tabs".into(),
                 "close".into(),
                 "663382210".into(),
@@ -1868,7 +1671,7 @@ mod flag_reorder_tests {
                 "close".to_string(),
                 "663382210".to_string(),
                 "--profile".to_string(),
-                "tonyhe379".to_string()
+                "work-profile".to_string()
             ]
         );
         let argv = std::iter::once("ap-browser".to_string())
@@ -1879,7 +1682,7 @@ mod flag_reorder_tests {
             cli.command,
             super::Cmd::Tabs(super::TabsCmd::Close { id: 663382210 })
         ));
-        assert_eq!(cli.profile.as_deref(), Some("tonyhe379"));
+        assert_eq!(cli.profile.as_deref(), Some("work-profile"));
     }
 
     #[test]
@@ -1906,35 +1709,6 @@ mod flag_reorder_tests {
             },
         )
         .is_none());
-    }
-}
-
-fn error_to_exit_code(resp: &Value) -> i32 {
-    match resp
-        .get("error")
-        .and_then(|e| e.get("code"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-    {
-        "TAB_NOT_FOUND" => 3,
-        "DEBUGGER_ATTACH_FAILED"
-        | "CDP_ERROR"
-        | "JS_EXCEPTION"
-        | "SELECTOR_NO_MATCH"
-        | "STALE_REF"
-        | "INVALID_SELECTOR"
-        | "TEXT_MISMATCH"
-        | "NOT_VISIBLE"
-        | "NOT_INTERACTABLE"
-        | "ELEMENT_OBSCURED"
-        | "OPTION_NOT_FOUND"
-        | "NOT_A_SELECT"
-        | "FILTER_DENIED"
-        | "INTERNAL" => 4,
-        "TIMEOUT" => 5,
-        "MULTIPLE_PROFILES" => 6,
-        "OFFLINE" => 7,
-        _ => 1,
     }
 }
 
@@ -1982,13 +1756,10 @@ fn base64_decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn atty_is_tty() -> bool {
-    std::io::stdout().is_terminal()
-}
-
 fn run_sites_command(args: &[String]) -> Result<()> {
     let registry = sites::Registry::load();
-    let human = args.iter().any(|a| a == "--human");
+    let json_mode = output::json_requested() || args.iter().any(|a| a == "--json");
+    let human = !json_mode && args.iter().any(|a| a == "--human");
     match args.first().map(|s| s.as_str()) {
         Some("list") => {
             let want_full = args.iter().any(|a| a == "--full");
@@ -2171,13 +1942,25 @@ fn run_sites_command(args: &[String]) -> Result<()> {
             let home = dirs::home_dir();
             if let Some(doc_path) = resolve_site_doc_path(site, cwd.as_deref(), home.as_deref()) {
                 let contents = std::fs::read_to_string(&doc_path)?;
-                println!(
-                    "doc: {}",
-                    std::fs::canonicalize(&doc_path)
-                        .unwrap_or_else(|_| doc_path.clone())
-                        .display()
-                );
-                println!("\n{}", contents);
+                let resolved = std::fs::canonicalize(&doc_path).unwrap_or(doc_path.clone());
+                if json_mode {
+                    let data = json!({
+                        "site": site,
+                        "path": resolved.display().to_string(),
+                        "content": contents,
+                    });
+                    output::emit_machine(&output::envelope_ok(data, None), false);
+                } else {
+                    println!("doc: {}", resolved.display());
+                    println!("\n{}", contents);
+                }
+            } else if json_mode {
+                let data = json!({
+                    "site": site,
+                    "found": false,
+                    "hint": "no knowledge doc for this site yet; see skill/references/create-site.md",
+                });
+                output::emit_machine(&output::envelope_ok(data, None), false);
             } else {
                 println!(
                     "no knowledge doc for '{}' yet. See skill/references/create-site.md to create one.",
@@ -2218,6 +2001,7 @@ fn resolve_site_doc_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::raw_payload;
 
     #[test]
     fn resolve_site_doc_falls_back_to_adapter_readme_and_installed_skills() {
@@ -2270,7 +2054,7 @@ mod tests {
 
     #[test]
     fn offline_transport_failures_exit_seven() {
-        assert_eq!(exit_code_for("OFFLINE"), 7);
+        assert_eq!(output::exit_code_for_code("OFFLINE"), 7);
     }
 
     #[test]

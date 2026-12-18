@@ -5,6 +5,8 @@ import vm from "node:vm";
 import * as filters from "./filter-enforcement.mjs";
 import * as runtime from "./runtime-helpers.mjs";
 import * as snapshot from "./state-snapshot.mjs";
+import * as windowCaps from "./window-capabilities.mjs";
+import * as keys from "./keys.mjs";
 import { createRecordingGuard } from "./recording-guard.mjs";
 import { recordingCapabilities } from "./recording.mjs";
 
@@ -121,6 +123,9 @@ async function harness(t, initial = {}) {
 			async reload() {},
 		},
 		windows: {
+			async getAll() {
+				return [{ id: 7 }, { id: 8 }];
+			},
 			async getLastFocused() {
 				return { id: 7 };
 			},
@@ -163,6 +168,8 @@ async function harness(t, initial = {}) {
 		...filters,
 		...runtime,
 		...snapshot,
+		...windowCaps,
+		...keys,
 		createRecordingGuard,
 		recordingCapabilities,
 		chrome,

@@ -5,6 +5,8 @@ import vm from "node:vm";
 import * as filters from "./filter-enforcement.mjs";
 import * as runtime from "./runtime-helpers.mjs";
 import * as snapshot from "./state-snapshot.mjs";
+import * as windowCaps from "./window-capabilities.mjs";
+import * as keys from "./keys.mjs";
 import { createRecordingGuard } from "./recording-guard.mjs";
 import { recordingCapabilities } from "./recording.mjs";
 
@@ -76,7 +78,7 @@ async function harness() {
 		runtime: { connectNative: () => port, getManifest: () => ({ version: "test" }), onInstalled: event(), onStartup: event(), onMessage: event() },
 		tabs: { onRemoved: event(), onUpdated: event(), async get() { return tab; }, async query() { return [tab]; }, async create(props) { return { id: 99, windowId: 1, active: props.active !== false, url: props.url || "", title: "" }; }, async remove(id) { for (const fn of chrome.tabs.onRemoved.listeners) fn(id, { windowId: 1, isWindowClosing: false }); }, async sendMessage() {} },
 		tabGroups: { async query() { return []; } },
-		windows: { onRemoved: event(), async getLastFocused() { return { id: 1 }; } },
+		windows: { onRemoved: event(), async getAll() { return [{ id: 1 }]; }, async getLastFocused() { return { id: 1 }; } },
 		debugger: {
 			onEvent: event(), onDetach: event(), async attach() { calls.push({ method: "attach" }); },
 			async detach(target) { calls.push({ method: "detach" }); for (const fn of chrome.debugger.onDetach.listeners) fn(target); },
@@ -95,7 +97,7 @@ async function harness() {
 		alarms: { onAlarm: event(), async get() { return {}; } }, commands: { onCommand: event() },
 	};
 	const context = vm.createContext({
-		...filters, ...runtime, ...snapshot, createRecordingGuard, recordingCapabilities,
+		...filters, ...runtime, ...snapshot, ...windowCaps, ...keys, createRecordingGuard, recordingCapabilities,
 		chrome, console, TextEncoder, btoa, navigator: { userAgent: "test" },
 		setTimeout(fn, ms) { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
 		clearTimeout(id) { timers.delete(id); },

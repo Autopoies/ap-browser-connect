@@ -5,6 +5,8 @@ import vm from "node:vm";
 import * as filters from "./filter-enforcement.mjs";
 import * as runtime from "./runtime-helpers.mjs";
 import * as snapshot from "./state-snapshot.mjs";
+import * as windowCaps from "./window-capabilities.mjs";
+import * as keys from "./keys.mjs";
 import { createRecordingController, recordingCapabilities } from "./recording.mjs";
 import { createRecordingGuard } from "./recording-guard.mjs";
 import { facts, metrics, deferred, jpeg, wire } from "./recording-v2-harness.mjs";
@@ -27,7 +29,7 @@ async function harness(){
  }};ports.push(p);return p;}
  const chrome={
   storage:{local:storage,session:storage,onChanged:event()},runtime:{connectNative:port,getManifest:()=>({version:"test"}),onInstalled:event(),onStartup:event(),onMessage:event()},
-  tabs:{onRemoved:event(),onUpdated:event(),onActivated:event(),async get(id){return tabs.find(t=>t.id===id);},async query(q){queries++;return tabs.filter(t=>!q.active||t.active);},async sendMessage(){}},windows:{onRemoved:event(),async getLastFocused(){return {id:1};}},
+  tabs:{onRemoved:event(),onUpdated:event(),onActivated:event(),async get(id){return tabs.find(t=>t.id===id);},async query(q){queries++;return tabs.filter(t=>!q.active||t.active);},async sendMessage(){}},windows:{onRemoved:event(),async getAll(){return [{id:1}];},async getLastFocused(){return {id:1};}},
   debugger:{onEvent:event(),onDetach:event(),async attach(s){calls.push({method:"attach",source:s});if(control.attachError)throw Error(control.attachError);},async detach(s){calls.push({method:"detach",source:s});if(control.detachFail)throw Error("detach failed");for(const f of chrome.debugger.onDetach.listeners)f(s);},async sendCommand(source,method,params){
    calls.push({source,method,params});if(method === "Page.enable" && control.blockEnable)await control.blockEnable.promise;
    if(method === "Runtime.evaluate" && params.expression === "long" && control.blockNormal)await control.blockNormal.promise;
@@ -36,7 +38,7 @@ async function harness(){
    if(method === "Page.captureScreenshot"){if(control.shotGate)await control.shotGate.promise;if(control.shotError)throw Error("capture failed");return {data:jpeg};}return {};
   }},action:{onClicked:event(),async setIcon(){}},alarms:{onAlarm:event(),async get(){return {};}},commands:{onCommand:event()}
  };
- context=vm.createContext({...filters,...runtime,...snapshot,chrome,console,TextEncoder,structuredClone,navigator:{userAgent:"test"},btoa,atob,setTimeout:setTimer,clearTimeout:clearTimer,createRecordingGuard,recordingCapabilities,createRecordingController:o=>createRecordingController({...o,now:()=>now,setTimer,clearTimer})});
+ context=vm.createContext({...filters,...runtime,...snapshot,...windowCaps,...keys,chrome,console,TextEncoder,structuredClone,navigator:{userAgent:"test"},btoa,atob,setTimeout:setTimer,clearTimeout:clearTimer,createRecordingGuard,recordingCapabilities,createRecordingController:o=>createRecordingController({...o,now:()=>now,setTimer,clearTimer})});
  vm.runInContext(source,context,{filename:"background.js"});await flush();
  const advance=async ms=>{const end=now+ms;await flush();for(let i=0;i<20000;i++){const next=[...timers].filter(([,t])=>t.at<=end).sort((a,b)=>a[1].at-b[1].at||a[0]-b[0])[0];if(!next){now=end;await flush();return;}now=next[1].at;timers.delete(next[0]);next[1].fn();await flush();}throw Error("timer loop");};
  const rpc=async(method,params={},selected=ports.at(-1))=>{const id=nextRpc++;const pending=context.handleNativeMessage({jsonrpc:"2.0",id,method,params},selected);if(method === "record.start")await advance(40);await pending;return responses.find(m=>m.id===id);};

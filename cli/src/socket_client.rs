@@ -1,7 +1,7 @@
 //! Socket discovery, profile resolution, dialing.
 
 use crate::cli_frame;
-use crate::ProfileInfo;
+use crate::profiles::{ProfileInfo, WindowCapability};
 use anyhow::{anyhow, bail, Context, Result};
 use ap_browser_core::transport;
 use serde_json::json;
@@ -19,6 +19,7 @@ enum ResolveFailure {
         want: String,
         online: String,
         had_probe_errors: bool,
+        from_default: bool,
     },
     Multiple {
         online: String,
@@ -46,11 +47,26 @@ impl ResolveFailure {
                 "no extension instance online (looked for ap-browser-* in {dir}). \
                  Is Chrome running with the ap-browser-connect extension loaded?"
             ),
-            ResolveFailure::NoProfileMatch { want, online, .. } => anyhow!(
-                "no online profile matches `{want}`.\n\
-                 Online profiles:\n{online}\n\
-                 Run `ap-browser use <id|label>` to switch."
-            ),
+            ResolveFailure::NoProfileMatch {
+                want,
+                online,
+                from_default,
+                ..
+            } => {
+                if from_default {
+                    anyhow!(
+                        "saved default profile `{want}` is not online.\n\
+                         Online profiles:\n{online}\n\
+                         Inspect `ap-browser status`; switch explicitly with `ap-browser use <id|label>`."
+                    )
+                } else {
+                    anyhow!(
+                        "no online profile matches `{want}`.\n\
+                         Online profiles:\n{online}\n\
+                         Run `ap-browser use <id|label>` to switch."
+                    )
+                }
+            }
             ResolveFailure::Multiple { online } => anyhow!(
                 "multiple profiles online, none selected.\n\
                  Run `ap-browser profiles` then `ap-browser use <id>`.\n\
@@ -129,8 +145,9 @@ fn resolve_socket_inner(
 
     let wanted: Option<String> = match profile_override.map(String::from) {
         Some(s) => Some(s),
-        None => crate::read_current_profile().ok().flatten(),
+        None => crate::profiles::read_current_profile().ok().flatten(),
     };
+    let from_default = profile_override.is_none();
 
     if let Some(want) = wanted {
         if let Some(direct) = match_direct_instance_id(&ids, &want) {
@@ -152,6 +169,7 @@ fn resolve_socket_inner(
             want,
             online: format_probe_outcomes(&outcomes),
             had_probe_errors,
+            from_default,
         });
     }
 
@@ -312,6 +330,11 @@ pub fn probe_info(id: &str) -> Result<ProfileInfo> {
         .get("data")
         .ok_or_else(|| anyhow!("no data field in info response"))?;
     let active_tab = data.get("active_tab");
+    let windows = data.get("windows").and_then(|w| {
+        let count = w.get("count")?.as_u64()?;
+        let has_window = w.get("has_window")?.as_bool()?;
+        Some(WindowCapability { count, has_window })
+    });
     Ok(ProfileInfo {
         instance_id: data
             .get("instance_id")
@@ -327,6 +350,7 @@ pub fn probe_info(id: &str) -> Result<ProfileInfo> {
             .and_then(|t| t.get("title"))
             .and_then(|v| v.as_str())
             .map(String::from),
+        windows,
     })
 }
 
@@ -393,6 +417,7 @@ mod tests {
             want: "work".into(),
             online: "  abc  work2".into(),
             had_probe_errors: false,
+            from_default: false,
         };
         let multiple = ResolveFailure::Multiple {
             online: "  abc  def".into(),
@@ -452,6 +477,7 @@ mod tests {
                     label: Some("Beta".into()),
                     active_tab_url: Some("https://example.com".into()),
                     active_tab_title: None,
+                    windows: None,
                 }),
             },
         ];

@@ -305,9 +305,9 @@ If you skipped Step 1d (selector verification), this is where you'll find out â€
 ## Step 6: Real invocation
 
 ```bash
-ap-browser <site> <cmd> "real arg" --format json
-ap-browser <site> <cmd> "real arg"               # auto NDJSON when piped
-ap-browser <site> <cmd> | jq '.field'
+ap-browser <site> <cmd> "real arg" --json          # canonical envelope
+ap-browser <site> <cmd> "real arg" --format ndjson # explicit stream records
+ap-browser <site> <cmd> | jq '.data.field'         # piped default is the envelope
 ```
 
 ## Common failure patterns (from real adapters)
